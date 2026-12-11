@@ -18,7 +18,3 @@ Open ADAPT_analysis.Rmd on GitHub or render with R Markdown. Analysis chunks are
 Private identifier lists (one ID per line): shared_taxa_subjects.txt, longitudinal_subjects.txt, subject_plot_order.txt, excluded_oral_samples.txt, excluded_urine_samples.txt, first_samples.txt. Preserve the original subject order and exclusions when reproducing results. Never distribute these files.
 
 Legacy dependencies include phyloseq, vegan, tidyverse, openxlsx, genefilter, coin, PMA, ade4, ggformula, hues, gridExtra, gplots, RAM, graph4lg, exactRankTests and nlme. See library calls for the full list. Original vegan::adonis and ANCOM calls are retained to avoid unvalidated statistical changes; compatible historical versions or a validated migration are required. No execution or statistical validation with protected data has been performed. Helper scripts and a license are withheld pending redistribution rights review.
-
-## Additional study: perioperative skin microbiome
-
-See [skin-microbiome/](skin-microbiome/) for a separate source-only analysis associated with the 2026 mSphere paper (DOI: 10.1128/msphere.00531-26). It is not part of the ADAPT cohort.
