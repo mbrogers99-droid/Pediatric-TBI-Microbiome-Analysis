@@ -1,0 +1,2332 @@
+---
+title: "Perioperative skin microbiome analysis — source archive"
+output:
+  html_document:
+    code_folding: show
+---
+
+Code-only archive associated with the skin microbiome study (DOI: 10.1128/msphere.00531-26). No clinical records or executed outputs are included.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(eval = FALSE, echo = TRUE)
+```
+
+#Load in libraries and datasets, root tree
+```{r crs-001}
+dir.create("results/private", recursive = TRUE, showWarnings = FALSE)
+# Local, authorized configuration only; no participant identifiers are distributed.
+case_ids <- readRDS("data/private/case_ids.rds")
+exclusions <- readRDS("data/private/exclusions.rds")
+library("grid")
+library("ggplotify")
+library("graph4lg")
+library("ggstance")
+library("ggformula")
+library(DirichletMultinomial)
+library(lattice)
+library(xtable)
+library(parallel)
+library("ggplot2")
+library("PMA")
+library("dplyr")
+library("ade4")
+library("doParallel")
+library("DT")
+library("exactRankTests")
+library("foreach")
+library("coin")
+library("Rcpp")
+library("Hmisc")
+library("genefilter")
+library("ggrepel")
+library("phyloseq")
+library("vegan")
+library("shiny")
+library("reshape2")
+library("hues")
+library("gridExtra")
+library("tidyverse")
+library("knitr")
+library("openxlsx")
+library("microbiome")
+library("phangorn")
+library("phytools")
+
+ps<-import_biom("data/private/meta.biom",treefilename="data/private/tree.nwk",refseqfilename="data/private/seqs.fna",parseFunction=parse_taxonomy_greengenes)
+require("ape")
+phy_tree(ps)<-root(phy_tree(ps), sample(taxa_names(ps), 1), resolve.root=TRUE)
+meta<-sample_data(ps)
+meta$SampleID2<-rownames(meta)
+sample_data(ps)<-meta
+#samplethings<-sample_data(ps)
+#sort(sample_sums(ps))
+source("scripts/miseqR.R")
+source("scripts/ancom_updated_code.r")
+
+ps_filtered<-prune_samples(sample_sums(ps)>=500,ps)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_filtered2<-ps_filtered%>%subset_samples(Description!="Rick")%>%prune_taxa(taxa_sums(.) > 0, .)
+batchname<-strsplit(sample_names(ps_filtered2),"_")
+j<-as.vector("")
+for (i in 1:length(batchname)){
+  j[i]<-batchname[[i]][2]
+}
+j<-as.data.frame(j)
+tmp<-sample_data(ps_filtered2)
+Batch<-j
+tmp<-cbind(tmp, Batch)
+sample_data(ps_filtered2)<-tmp
+meta<-sample_data(ps_filtered2)
+```
+
+#Compare samples
+```{r crs-002}
+meta<-sample_data(ps_filtered2)
+groups<-meta$SampleLabel
+unique(meta$SampleLabel)
+write.table(meta, "results/private/text.txt")
+meta<-subset(meta, SampleLabel!="EC")
+metalcs<-meta[c(meta$SampleLabel=="LCS"|meta$SampleLabel=="LCF"),]
+metaSCF1<-meta[c(meta$SampleLabel=="SCF1"),]
+metaSCF2<-meta[c(meta$SampleLabel=="SCF2"),]
+metaDSC<-meta[c(meta$SampleLabel=="DSC"),]
+metaDSA1<-meta[c(meta$SampleLabel=="DSA1"),]
+metaDSA2<-meta[c(meta$SampleLabel=="DSA2"),]
+metaF<-meta[c(meta$SampleLabel=="F"),]
+pDSC<-metaDSC$PatientID
+pDSA1<-metaDSA1$PatientID
+pDSA2<-metaDSA2$PatientID
+a<-venn(list(pDSC,pDSA1,pDSA2))
+
+```
+#Figure1
+```{r crs-003}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+pschestab<-ps_rare%>%subset_samples(BodySite=="chest"|BodySite=="abdomen")
+alphaall<-estimate_richness(pschestab, measures=c("Observed","Shannon"))
+meta<-sample_data(pschestab)
+adiv<-cbind(meta,alphaall)
+adiv$PostOpDay<-as.numeric(adiv$PostOpDay)
+adiv<-adiv[!((adiv$Timetext=="Visit")&(adiv$PostOpDay>4)),]
+adiv<-adiv[!((adiv$Othername=="CRS_03_031_0_DSA1")),]
+adiv<-adiv[!((adiv$Othername=="CRS_01_002_32_POSTA")),]
+adiv<-adiv[!((adiv$Othername=="CRS_03_012_00_POSTA")),]
+adiv<-adiv[!((adiv$Othername=="CRS_03_012_00_POSTC")),]
+adiv<-adiv[!((adiv$Othername=="CRS_01_002_00_POSTC")),]
+adiv<-adiv[!((adiv$Othername=="CRS_01_006_00_POSTC")),]
+cols=iwanthue(n=4)
+adiv$Description<-factor(adiv$Description, levels=c("Abdomen_preop_clinic_visit","Chest_PreOpClinicVisit","Abdomen_day_of_surgery_before_prep","Abdomen_day_of_surgery_after_prep","Chest_DayofSurgery","AbdomenafterSurgery","ChestAfterSugery","Abdomen_postclinicvisit","Chest_PostOpClinicVisit"), labels=c("Abdomen","Chest","Abdomen pre-prep","Abdomen post-prep","Chest","Abdomen","Chest","Abdomen","Chest"))
+adiv$PostOpDay<-as.factor(adiv$PostOpDay)
+adiv$Timetext<-factor(adiv$Timetext, levels=c("Pre-Op Visit","DayofSurgery","Visit","Post-Clinic_Visit"))
+Fig1<-ggplot(adiv, aes(x=PostOpDay,y=Observed,fill=Description))+geom_boxplot()+facet_grid(~Timetext,scales="free")+scale_fill_manual(values=cols)+theme_classic()+ylab("Observed OTUs")
+ggsave(plot=Fig1, file="results/private/Fig1.pdf", width=11, height=8.5)
+
+#Stats
+adivprepcomparewilco<-subset(adiv, (BodySite=="abdomen")&(SampleLabel=="DSA2"|SampleLabel=="DSA1"))
+wilcox.exact(Observed~SampleLabel, data=adivprepcomparewilco)
+
+Abchestwilco<-subset(adiv, (BodySite=="abdomen"|BodySite=="chest")&(SampleLabel!="DSA2"))
+Abchestwilco<-as.data.frame(Abchestwilco)
+Abchestwilco$SampleLabel<-gsub("AS","S",Abchestwilco$SampleLabel)
+
+w<-as.list("")
+#Commpare Pre clinic
+precompare<-subset(Abchestwilco,SampleLabel=="PREC"|SampleLabel=="PREA")
+w[["PRE"]]<-wilcox.exact(Observed~SampleLabel, data=precompare)
+
+#Surgery
+Dayofsurgerycompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==0)&(SampleLabel!="DSA2")))
+w[["SURGERY"]]<-wilcox.exact(Observed~SampleLabel, data=Dayofsurgerycompare)
+
+#1
+Dayofsurgerycompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==1)&(SampleLabel!="DSA2")))
+w[["DAY1"]]<-wilcox.exact(Observed~Description, data=Dayofsurgerycompare)
+
+#2
+Dayofsurgerycompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==2)&(SampleLabel!="DSA2")))
+w[["DAY2"]]<-wilcox.exact(Observed~Description, data=Dayofsurgerycompare)
+
+#3
+Dayofsurgerycompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==3)&(SampleLabel!="DSA2")))
+w[["DAY3"]]<-wilcox.exact(Observed~Description, data=Dayofsurgerycompare)
+
+#4
+Dayofsurgerycompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==4)&(SampleLabel!="DSA2")))
+w[["DAY4"]]<-wilcox.exact(Observed~Description, data=Dayofsurgerycompare)
+
+#POST
+
+Postcliniccompare<-subset(adiv, ((BodySite=="abdomen"|BodySite=="chest")&(PostOpDay==45)&(SampleLabel!="DSA2")))
+w[["POST"]]<-wilcox.exact(Observed~Description, data=Postcliniccompare)
+
+```
+
+#FigS1 - Abdomen and Fecal Alpha diversity
+```{r crs-004}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+AbFecal<-ps_rare%>%subset_samples(BodySite=="abdomen"|BodySite=="stool"|BodySite=="ileostomy")
+AbFecal<-ps_rare%>%subset_samples(Description=="Abdomen_preop_clinic_visit"|Description=="AbdomenafterSurgery"|Description=="Abdomen_postclinicvisit"|Description=="Colon_specimen_lumen_contents_swab"|Description=="Colon_specimen_lumen_contents_tube"|Description=="Stool_Dayofsurgery"|Description=="Stool_aftersurgery"|Description=="Ileostomypostsurgery")
+alphaall<-estimate_richness(AbFecal, measures=c("Observed","Shannon"))
+meta<-sample_data(AbFecal)
+alphameta<-cbind(meta,alphaall)
+AbFecalalphameta<-alphameta
+AbFecalalphameta$BodySite<-factor(AbFecalalphameta$BodySite, levels=c("abdomen","stool","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","ileostomy"), labels=c("Abdomen","Gut","Gut","Gut","Gut"))
+AbFecalalphameta<-subset(AbFecalalphameta, Description!="IleostomyDayofsurgery")
+AbFecalalphameta$Description<-factor(AbFecalalphameta$Description,
+levels=c("Abdomen_preop_clinic_visit","AbdomenafterSurgery","Abdomen_postclinicvisit","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","Stool_Dayofsurgery","Stool_aftersurgery","Ileostomypostsurgery"),labels=c("Pre-operative Clinic Visit","Post-surgery Stay","Post-operative clinic visit","Lumen contents swab","Lumen contents tube","Stool_Dayofsurgery","After surgery","Ileostomy post-surgery"))
+
+FigS1<-ggplot(AbFecalalphameta, aes(x=Description,y=Observed))+geom_jitter(width=0.1)+theme_light()+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme(axis.text.x=element_text(angle=90,size=8,hjust=1))+facet_grid(~BodySite,scales = "free")+ylab("Observed OTUs")+xlab(NULL)
+
+w<-pairwise.wilcox.test(x=AbFecalalphameta$Observed,g=AbFecalalphameta$Description,p.adjust.method = "none")
+ggsave(plot=FigS1, file="results/private/FigS1.pdf", width=11, height=8.5,)
+```
+
+
+#Figure 2A
+```{r crs-005}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+ps_abstool<-ps_rare%>%subset_samples(Description=="Abdomen_preop_clinic_visit"|Description=="Abdomen_day_of_surgery_before_prep"|Description=="AbdomenafterSurgery"|Description=="Abdomen_postclinicvisit"|Description=="Stool_aftersurgery"|Description=="Colon_specimen_lumen_contents_swab"|Description=="Colon_specimen_lumen_contents_tube"|Description=="Chest_PreOpClinicVisit"|Description=="Chest_DayofSurgery"|Description=="ChestAfterSugery"|Description=="Chest_PostOpClinicVisit")
+#wunifrac<-phyloseq::distance(ps_abstool,method="wunifrac")
+
+meta<-sample_data(ps_abstool)
+set.seed(4235421)
+# proj <- get_ordination(pseq, "MDS", "bray")
+ord <- ordinate(ps_abstool, "PCoA", "jaccard")
+meta<-sample_data(ps_abstool)
+colSums(ord$values)
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+bdiv$BodySite<-factor(bdiv$BodySite, levels=c("abdomen","chest","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","stool"),labels=c("Abdomen","Chest","Gut","Gut","Gut"))
+l<-length(unique(bdiv$Description))
+cols<-iwanthue(9)
+bdiv$Description<-factor(bdiv$Description,levels=c("Abdomen_preop_clinic_visit","Abdomen_day_of_surgery_before_prep","AbdomenafterSurgery","Abdomen_postclinicvisit","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","Stool_aftersurgery","Chest_PreOpClinicVisit","Chest_DayofSurgery","ChestAfterSugery","Chest_PostOpClinicVisit"),labels=c("Before surgery","Before surgery","Visit","Post-clinic visit","Before surgery","Before surgery","Visit","Before surgery","Before surgery","Visit","Post-clinic visit"))
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+meta$BodySite<-factor(meta$BodySite, levels=c("abdomen","chest","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","stool"),labels=c("Abdomen","Chest","Gut","Gut","Gut"))
+
+Allsamplesunifrac<-phyloseq::distance(ps_abstool,method="wunifrac")
+pairwise.adonis2(Allsamplesunifrac~BodySite,data=meta)
+ad<-adonis2(Allsamplesunifrac~BodySite,data=meta)
+#print(c)
+print(ad)
+mod<-betadisper(Allsamplesunifrac, meta$BodySite, type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+
+
+Fig2A<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=BodySite))+geom_point(size=2)+scale_colour_manual(values=c("blue","red","black"))+theme_classic()+ylab("PcoA2(4.54%)")+xlab("PcoA1(9.54%)")+ggtitle("A")
+ggsave(plot=Fig2A, file="results/private/Fig2A.pdf", width=11, height=8.5)
+pdf("results/private/Fig2A.pdf",width=8.5,height=5.5,useDingbats = FALSE)
+Fig2A
+dev.off()
+```
+
+#Figure 2B
+```{r crs-006}
+psChest<-ps_rare%>%subset_samples(BodySite=="chest"&(Gender=="M"|Gender=="F"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(psChest)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+Allsamplesunifrac<-phyloseq::distance(psChest,method="wunifrac")
+ord <- ordinate(psChest, "PCoA", "wunifrac")
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+unique(bdiv$Description)
+cols<-iwanthue(n=5)
+cols2<-cols[-3]
+bdiv$Description<-factor(bdiv$Description, levels=c("Chest_PreOpClinicVisit","Chest_DayofSurgery","ChestAfterSugery","Chest_PostOpClinicVisit"))
+Fig2B<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=Description))+geom_point()+scale_colour_manual(values=cols2)+theme_classic()+stat_ellipse()+ylab("PCoA2(21.74%)")+xlab("PCoA1(24.72%)")+ggtitle("B")
+ggsave(plot=Fig2B, file="results/private/Fig2B.pdf", width=11, height=8.5)
+
+ad<-adonis2(Allsamplesunifrac~Description,data=meta)
+pairwise.adonis2(Allsamplesunifrac~Description,data=meta)
+#print(c)
+print(ad)
+mod<-betadisper(Allsamplesunifrac, meta$Description, type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+#grid.table(ad,mod.HSD$group)
+
+ccentroids<-mod$centroids
+ccentroids<-as.data.frame(ccentroids)
+ccentroids<-ccentroids[,1:2]
+a<-ggplot(ccentroids, aes(x=PCoA1,y=PCoA2,colour=rownames(ccentroids)))+geom_point()
+```
+#Fig2C
+
+```{r crs-007}
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(SampleLabel=="AS"|SampleLabel=="S"|SampleLabel=="PREA"|SampleLabel=="POSTA"|SampleLabel=="DSA1"|SampleLabel=="DSA2"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+wunifrac<-phyloseq::distance(ps_abdomen,method="wunifrac")
+#wunifrac<-as.matrix(wunifrac)
+ord <- ordinate(ps_abdomen, "PCoA", "wunifrac")
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+unique(bdiv$Description)
+cols<-iwanthue(n=5)
+bdiv$Description<-factor(bdiv$Description, levels=c("Abdomen_preop_clinic_visit","Abdomen_day_of_surgery_before_prep","Abdomen_day_of_surgery_after_prep","AbdomenafterSurgery","Abdomen_postclinicvisit"))
+Fig2C<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=Description))+geom_point()+scale_colour_manual(values=cols)+stat_ellipse()+theme_classic()+ylab("PCoA2(14.11%)")+xlab("PCoA1(23.44%)")
+#ggsave(plot=Fig8, file="results/private/Fig8.pdf", width=11, height=8.5)
+
+ad<-adonis2(wunifrac~Description,data=meta)
+pwad<-pairwise.adonis2(wunifrac~Description,data=meta)
+#print(c)
+mod<-betadisper(wunifrac, meta$Description, type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+legendlabels<-Fig2C
+Fig2B<-Fig2B+theme(legend.text=element_text(size=6),legend.title=element_blank(),legend.position="none")
+Fig2C<-Fig2C+theme(legend.text=element_text(size=6),legend.title=element_blank(),legend.position="none")+ggtitle("C")
+
+ccentroids<-mod$centroids
+ccentroids<-as.data.frame(ccentroids)
+ccentroids<-ccentroids[,1:2]
+a<-ggplot(ccentroids, aes(x=PCoA1,y=PCoA2,colour=rownames(ccentroids)))+geom_point()
+
+
+pdf("results/private/Fig2tmp.pdf", width=8.5, height=9.5,useDingbats = FALSE)
+grid.arrange(Fig2A,Fig2C,Fig2B,layout_matrix=rbind(c(1,1),c(2,3)),ncol=2)
+dev.off()
+```
+
+
+
+
+#Figure 3
+
+```{r crs-008}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=111)
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(Description=="Abdomen_preop_clinic_visit"|Description=="AbdomenafterSurgery"|Description=="Abdomen_postclinicvisit"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+pnums<-unique(meta$PatientID)
+pnums<-as.vector(pnums)
+tmp<-as.list("")
+
+for (i in 1:length(pnums)){
+  tmp[[i]]<-as.data.frame(meta[meta$PatientID==pnums[i],])
+}
+
+dfas<-as.list("")
+Metafix<-as.list("")
+for (i in 1:67){
+df<-tmp[[i]]
+v<-c("PREA","AS","S","POSTA")
+dfs<-subset(df, SampleLabel=="AS"|SampleLabel=="S")
+dfsordered<-dfs[order(dfs$PostOpDay),]
+keepAS<-dfsordered[1,]
+keepPRE<-subset(df, SampleLabel=="PREA")
+keepPOST<-subset(df, SampleLabel=="POSTA")
+all<-rbind(keepPRE,keepAS,keepPOST)
+all<-subset(all, SampleLabel=="PREA"|SampleLabel=="S"|SampleLabel=="AS"|SampleLabel=="POSTA")
+if(dim(all)[1]>2){
+  Metafix[[i]]<-all
+}
+}
+Metafix2<-Metafix[lapply(Metafix, length)>0]
+
+metafinal<-do.call(rbind.data.frame, Metafix)
+samples<-as.vector(metafinal$SampleID2)
+
+
+ps_abdomen2<-ps_abdomen%>%subset_samples(SampleID2%in%samples)%>%prune_taxa(taxa_sums(.) > 0, .)
+wunifrac<-phyloseq::distance(ps_abdomen2,method="wunifrac")
+wunifrac<-as.matrix(wunifrac)
+Abdist<-cbind(metafinal,wunifrac)
+Abdist<-as.data.frame(Abdist)
+Abdist<-Abdist[order(Abdist$Description),]
+ods<-rownames(Abdist)
+
+mat2<-reorder_mat(wunifrac, ods)
+
+#colnames(Abdist)
+#POSTA - 1:19
+#PREA - 20:79
+#AS  - 80: 229
+
+PREAS<-as.vector("")
+r<-35
+c<-70
+for (i in 1:35){
+  r=r+1
+  c=c+1
+   PREAS[i]<-mat2[r,c]
+}
+
+POSTAS<-as.vector("")
+r<-0
+c<-70
+for (i in 1:35){
+  r=r+1
+  c=c+1
+   POSTAS[i]<-mat2[r,c]
+}
+
+r<-35
+c<-0
+PREPOST<-as.vector("")
+for (i in 1:35){
+  r=r+1
+  c=c+1
+   PREPOST[i]<-mat2[r,c]
+}
+All<-cbind(as.data.frame(PREAS),as.data.frame(POSTAS),as.data.frame(PREPOST))
+ids<-c(1:35)
+All<-cbind(ids,All)
+melted<-melt(All, id.vars="ids")
+melted$variable<-factor(melted$variable, levels=c("PREPOST","PREAS","POSTAS"))
+Fig3A<-ggplot(melted, aes(x=variable,y=as.numeric(value)))+geom_jitter(width=0.2)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+ylim(0,0.8)+ggtitle("A")+ylab("Weighted Unifrac Distance")+xlab(NULL)
+#ggsave(plot=Fig9, file="results/private/Fig9.pdf", width=11, height=8.5)
+h1<-pairwise.wilcox.test(x=as.numeric(melted$value),g=melted$variable,p.adjust.method = "none")
+
+#Compare means
+
+#colnames(Abdist)
+#POSTA - 1:35
+#PREA - 36:70
+#AS  - 71: 105
+
+POSPRE<-mat2[1:35,36:70]
+PREAS<-mat2[36:70,71:105]
+POSAS<-mat2[71:105,1:35]
+
+POSPREm<-as.data.frame(rowMeans(POSPRE))
+PREASm<-as.data.frame(rowMeans(PREAS))
+POSASm<-as.data.frame(rowMeans(POSAS))
+
+POSPREm$Group<-"PostPRE"
+colnames(POSPREm)[1]<-"Mean_Distance"
+PREASm$Group<-"PreAS"
+colnames(PREASm)[1]<-"Mean_Distance"
+POSASm$Group<-"PostAS"
+colnames(POSASm)[1]<-"Mean_Distance"
+All<-rbind(POSPREm,PREASm,POSASm)
+All$Group<-factor(All$Group, levels=c("PostPRE","PreAS","PostAS"))
+Fig3B<-ggplot(All, aes(x=Group,y=Mean_Distance))+geom_jitter(width=0.1)+geom_jitter(width=0.2)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+ylim(0,0.8)+geom_violin(alpha=0.5)+ggtitle("B")+ylab("Weighted Unifrac Distance")+xlab(NULL)
+h2<-pairwise.wilcox.test(x=All$Mean_Distance,g=All$Group,p.adj="bonferroni")
+#kable(h$p.value)
+
+pdf("results/private/Fig3tmp2.pdf", width=8.5, height=11,useDingbats = FALSE)
+grid.arrange(Fig3B,Fig3A,Fig3C,layout_matrix=rbind(c(1,2),c(3,3)),ncol=2)
+dev.off()
+
+#Compare All
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(Description=="Abdomen_preop_clinic_visit"|Description=="AbdomenafterSurgery"|Description=="Abdomen_postclinicvisit"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+meta$SampleLabel<-gsub("AS","S",meta$SampleLabel,perl=TRUE)
+wunifrac<-phyloseq::distance(ps_abdomen, method="wunifrac")
+dists<-as.matrix(wunifrac)
+meta<-meta[order(meta$SampleLabel),]
+ids<-as.vector(meta$SampleID2)
+abdistances2<-reorder_mat(dists,ids)
+PrevPost<-abdistances2[c(47:106),c(1:46)]
+PostAS<-abdistances2[c(1:46),c(107:253)]
+PrevAS<-abdistances2[c(47:106),c(107:253)]
+PrevPost<-rowMeans(PrevPost)
+PostAS<-rowMeans(PostAS)
+PrevAS<-rowMeans(PrevAS)
+PrevPost<-as.vector(PrevPost)
+PostAS<-as.vector(PostAS)
+PrevAS<-as.vector(PrevAS)
+PrevPost<-as.data.frame(PrevPost)
+PrevPost$Compare<-"PrevPost"
+colnames(PrevPost)[1]<-"Group"
+PostAS<-as.data.frame(PostAS)
+PostAS$Compare<-"PostAS"
+colnames(PostAS)[1]<-"Group"
+PrevAS<-as.data.frame(PrevAS)
+PrevAS$Compare<-"PrevAS"
+colnames(PrevAS)[1]<-"Group"
+All<-rbind(PrevPost,PostAS,PrevAS)
+All$Compare
+All$Compare<-factor(All$Compare, levels=c("PrevPost","PrevAS","PostAS"))
+Fig3A<-ggplot(All, aes(x=Compare, y=Group))+geom_jitter(width=0.2)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+ylim(0,0.8)+geom_violin(alpha=0.5)+ggtitle("B")+ylab("Weighted Unifrac Distance")+xlab(NULL)
+
+h2<-pairwise.wilcox.test(x=All$Group,g=All$Compare,p.adj="bonferroni")
+kable(h$p.value)
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=111)
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(SampleLabel=="AS"|SampleLabel=="S"|SampleLabel=="PREA"|SampleLabel=="POSTA"|SampleLabel=="DSA1"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+tmp<-subset(meta,SampleLabel="PREA")
+patients<-unique(tmp$PatientID)
+patients <- patients[!patients %in% exclusions$abdomen_subjects]
+
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_abdomen%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREA"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-20
+resdataabdomen<-resdata
+a<-ggplot(resdata, aes(x=as.numeric(PostOpDay), y=Value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Value,size=5),stat="spline",inherit.aes = FALSE)
+
+ps_chest<-ps_rare%>%subset_samples(BodySite=="chest"&(Gender=="M"|Gender=="F")&(SampleLabel=="CS"|SampleLabel=="PREC"|SampleLabel=="POSTC"|SampleLabel=="DSC"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_chest)
+tmp<-subset(meta,SampleLabel="PREC")
+patients<-unique(tmp$PatientID)
+# Optional abdomen exclusions not applied in chest analysis.
+patients <- patients[!patients %in% exclusions$chest_subjects]
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_chest%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREC"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-20
+reschest<-resdata
+chestab<-rbind(resdataabdomen,reschest)
+Fig3C<-ggplot(chestab, aes(x=as.numeric(PostOpDay),y=Value, colour=BodySite))+geom_jitter(width=0.1)+geom_smooth(se=TRUE)+theme_classic()+scale_colour_manual(values=c("red","black"))+scale_x_continuous(breaks=c(-2:5))+xlab("Post Surgery Day")+ylab("Weighted Unifrac Distance from Pre-clinic Visit Sample")+ggtitle("C")
+pdf("results/private/Fig3tmp2.pdf", width=8.5, height=11,useDingbats = FALSE)
+grid.arrange(Fig3A,Fig3B,Fig3C,layout_matrix=rbind(c(1,2),c(3,3)),ncol=2)
+dev.off()
+
+
+```
+
+#Figure4A
+```{r crs-009}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+psincision<-ps_rare%>%subset_samples(Site2=="incision"&Description!="Wound")%>%prune_taxa(taxa_sums(.) > 0, .)
+alphaincision<-estimate_richness(psincision, measures=c("Observed","Shannon"))
+meta<-sample_data(psincision)
+alphaall<-cbind(meta, alphaincision)
+alphaall$Description<-factor(alphaall$Description, levels=c("SubcutaneousFat-afterincision","SubcutaneousFat-afterclosure"))
+Fig4A<-ggplot(alphaall, aes(x=Description, y=Observed))+geom_jitter(width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+ggtitle("A")
+wilcox.exact(alphaall$Observed~alphaall$Description)
+#ggsave(plot=FigS2A, file="results/private/FigS2A.pdf", width=11, height=8.5)
+```
+
+#Figure4B
+```{r crs-010}
+j<-0
+ps_LCF_SCF<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(SampleLabel=="LCS"|SampleLabel=="SCF2"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_LCF_SCF)
+meta$SampleLabel
+patients<-meta$PatientID
+patients<-unique(patients)
+patientlist<-list("")
+
+for (i in 1:length(patients)){
+  patientselect<-patients[i]
+  tmp<-ps_LCF_SCF%>%subset_samples(PatientID==patientselect)
+  #print(patients[i])
+  meta2<-sample_data(tmp)
+  cats<-meta2$SampleLabel
+  cats<-unique(cats)
+  #print(cats)
+  #print(cats)
+  if(("SCF2"%in%cats)&("LCS"%in%cats)){
+  patientlist[[patientselect]]<-tmp
+  }
+}
+k<-as.list("")
+wu<-as.list("")
+for (i in 2:length(patientlist)){
+  j=j+1
+  phy<-patientlist[[i]]
+  wunifrac<-phyloseq::distance(phy, method="wunifrac")
+  w<-as.matrix(wunifrac)
+  tmp<-(w[2,1])
+  wu[[i]]<-tmp
+}
+
+interdists<-unlist(wu)
+interdists<-interdists[-1]
+interdists<-as.numeric(interdists)
+interdists<-as.data.frame(interdists)
+interdists$Group<-"Self"
+#Alldists
+
+wunifrac<-phyloseq::distance(ps_LCF_SCF, method="unifrac")
+meta<-sample_data(ps_LCF_SCF)
+wunifrac<-as.matrix(wunifrac)
+All<-cbind(meta, wunifrac)
+All<-All[order(All$SampleLabel),]
+orderlabels<-All$SampleID2
+mat2<-reorder_mat(wunifrac, orderlabels)
+
+matdists<-mat2[1:58,59:nrow(mat2)]
+matvec<-as.vector(matdists)
+matvec<-unique(matvec)
+matvec<-as.data.frame(matvec)
+matvec$Group<-"All"
+colnames(interdists)[1]<-"Dists"
+colnames(matvec)[1]<-"Dists"
+Combine<-rbind(interdists,matvec)
+a<-ggplot(Combine, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)
+w1<-wilcox.exact(Dists~Group, data=Combine)
+matavgs<-matdists
+means<-rowMeans(matavgs)
+means<-as.data.frame(means)
+means$Group<-"All"
+colnames(means)[1]<-"Dists"
+Combinemeans<-rbind(interdists,means)
+w3<-wilcox.exact(Dists~Group, data=Combinemeans)
+Combinemeans$Group<-factor(Combinemeans$Group, levels=c("All","Self"),labels=c("Interpatient\nDistances","Intrapatient\nDistances"))
+Fig4B<-ggplot(Combinemeans, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+xlab("Comparison")+ylab("Weighted Unifrac Distances")+ylim(0,1)+ggtitle("B")
+#ggsave(plot=ameans, file="results/private/Fig10.pdf", width=11, height=8.5)
+
+w2<-wilcox.exact(Dists~Group, data=Combinemeans)
+
+```
+
+#Figure4C
+```{r crs-011}
+j<-0
+ps_LCF_SCF<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(SampleLabel=="LCS"|SampleLabel=="SCF1"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_LCF_SCF)
+meta$SampleLabel
+patients<-meta$PatientID
+patients<-unique(patients)
+patientlist<-list("")
+patientselect<-as.vector("")
+for (i in 1:length(patients)){
+  patientselect<-patients[i]
+  tmp<-ps_LCF_SCF%>%subset_samples(PatientID==patientselect)
+  #print(patients[i])
+  meta2<-sample_data(tmp)
+  cats<-meta2$SampleLabel
+  cats<-unique(cats)
+  #print(cats)
+  #print(cats)
+  if(("SCF1"%in%cats)&("LCS"%in%cats)){
+  patientlist[[patientselect]]<-tmp
+  }
+}
+k<-as.list("")
+wu<-as.list("")
+for (i in 2:length(patientlist)){
+  j=j+1
+  phy<-patientlist[[i]]
+  wunifrac<-phyloseq::distance(phy, method="wunifrac")
+  w<-as.matrix(wunifrac)
+  tmp<-(w[2,1])
+  wu[[i]]<-tmp
+}
+
+interdists<-unlist(wu)
+interdists<-interdists[-1]
+interdists<-as.numeric(interdists)
+interdists<-as.data.frame(interdists)
+interdists$Group<-"Self"
+#Alldists
+
+wunifrac<-phyloseq::distance(ps_LCF_SCF, method="wunifrac")
+meta<-sample_data(ps_LCF_SCF)
+wunifrac<-as.matrix(wunifrac)
+All<-cbind(meta, wunifrac)
+All<-All[order(All$SampleLabel),]
+orderlabels<-All$SampleID2
+mat2<-reorder_mat(wunifrac, orderlabels)
+
+matdists<-mat2[1:58,59:nrow(mat2)]
+matvec<-as.vector(matdists)
+matvec<-unique(matvec)
+matvec<-as.data.frame(matvec)
+matvec$Group<-"All"
+colnames(interdists)[1]<-"Dists"
+colnames(matvec)[1]<-"Dists"
+Combine<-rbind(interdists,matvec)
+a<-ggplot(Combine, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)
+w1<-wilcox.exact(Dists~Group, data=Combine)
+matavgs<-matdists
+means<-rowMeans(matavgs)
+means<-as.data.frame(means)
+means$Group<-"All"
+colnames(means)[1]<-"Dists"
+Combinemeans<-rbind(interdists,means)
+Combinemeans<-rbind(interdists,means)
+Combinemeans$Group<-factor(Combinemeans$Group, levels=c("All","Self"),labels=c("Interpatient\nDistances","Intrapatient\nDistances"))
+Fig4C<-ggplot(Combinemeans, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+xlab("Comparison")+ylab("Weighted Unifrac Distances")+ylim(0,1)+ggtitle("C")
+#ggsave(plot=ameans, file="results/private/Fig10.pdf", width=11, height=8.5)
+w2<-wilcox.exact(Dists~Group, data=Combinemeans)
+pdf("results/private/Fig4tmp2.pdf",width=11,height=8.5,useDingbats = FALSE)
+grid.arrange(Fig4A,Fig4C,Fig4B,layout_matrix=rbind(c(1,1),c(2,3)))
+dev.off()
+```
+
+
+#Collapse to family
+
+```{r crs-012}
+ps_family <- ps_filtered2 %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+
+ps_familyrelative <- ps_filtered2 %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+
+Taxa<-tax_table(ps_familyrelative)[,5]
+Oturelative<-t(otu_table(ps_familyrelative))
+Otucounts<-t(otu_table(ps_family))
+colnames(Oturelative)<-Taxa
+colnames(Otucounts)<-Taxa
+
+meta<-sample_data(ps_filtered2)
+Oturelativeexport<-cbind(meta,Oturelative)
+Otucountsexport<-cbind(meta,Otucounts)
+write.table(Oturelativeexport,"results/private/Relativeabundancefamilies.txt",sep="\t",quote=FALSE)
+write.table(Otucountsexport,"results/private/Abundancefamilies.txt",sep="\t",quote=FALSE)
+```
+
+#QPCR
+#Figure 5B
+```{r crs-013}
+pcr<-read.table("data/private/Propionibacterium_data.txt", sep="\t", header=T)
+colnames(pcr)[1]<-"SampleID2"
+meta<-sample_data(ps)
+qpcr<-inner_join(meta,pcr,by="SampleID2")
+qpcr<-subset(qpcr, BodySite=="abdomen"|BodySite=="chest")
+Fig5B<-ggplot(qpcr, aes(x=as.numeric(PostOpDay),y=Propionibacterium))+geom_point()+geom_smooth(method="loess")+facet_grid(~BodySite)+ylim(0,175730.8)+xlim(-2,45)+ylim(0,50000)+theme_bw()+ggtitle("B")+xlab("Post-operative Date")
+```
+
+#Splines
+```{r crs-014}
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(SampleLabel=="SCF1"|SampleLabel=="SCF2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+select<-c("Bacteroidaceae","Lachnospiraceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+melted$Description<-factor(melted$Description, levels=c("SubcutaneousFat-afterincision","SubcutaneousFat-afterclosure"),labels=c("Subcutaneous Fat\nafterincision","Subcutaneous Fat\nafter closure"))
+melted<-subset(melted, variable%in%select)
+Fig5D<-ggplot(melted, aes(x=Description,y=value))+geom_jitter(width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+ggtitle("D")+theme(legend.position="none")+facet_grid(~variable)+ylim(0,1)+theme_bw()+ylab("Relative Abundance")
+hues<-iwanthue(n=80)
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(BodySite=="abdomen")%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_abdomenfamily<-ps_abdomenfamily%>%subset_samples(SampleLabel!="DSA2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()+geom_spline(aes(x = as.numeric(PostOpDay), y = Enterobacteriaceae))
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+select<-c("Enterobacteriaceae","Corynebacteriaceae")
+#select2<-c("Enterobacteriaceae","Corynebacteriaceae","Moraxellaceae","Micrococcaceae","Bacteroidaceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+melted<-subset(melted, variable%in%select)
+Ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+cory<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Corynebacteriaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Corynebacteriaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+Staph<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Staphylococcaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Staphylococcaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+
+hues<-iwanthue(n=80)
+Fig5A<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=PostOpDay,y=value,size=5),stat="spline",inherit.aes = FALSE)+facet_grid(~variable)+scale_colour_manual(values=hues)+ggtitle("A")+theme(legend.position="none")+ylim(0,1)+theme_bw()+theme(legend.position = "none")+ylab("Relative Abundance")+xlab("Post-operative Date")
+
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(BodySite=="chest")%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_abdomenfamily<-ps_abdomenfamily%>%subset_samples(SampleLabel!="DSA2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+sort(csums)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()+geom_spline(aes(x = as.numeric(PostOpDay), y = Enterobacteriaceae))
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+melted<-subset(melted, variable=="Moraxellaceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+Fig5C<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=PostOpDay,y=value,size=0.5),stat="spline",inherit.aes = FALSE)+facet_grid(~variable)+scale_colour_manual(values=hues)+theme(legend.position =NULL)+ggtitle("B")+ylim(0,1)+theme_bw()+theme(legend.position="none")+ylab("Relative Abundance")+xlab("Post-operative Date")+scale_x_continuous(breaks=c(-2,5,10,15))
+
+pdf("results/private/Figure5.pdf",width=11,height=8.5,useDingbats = FALSE)
+grid.arrange(Fig5A,Fig5B,Fig5D,layout_matrix=rbind(c(1,1,1,1),c(3,3,4,4)),ncol=4)
+dev.off()
+```
+
+
+
+
+#LEfSE for 12
+```{r crs-015}
+library("openxlsx")
+#Fig12 (PREA v AS)
+taxonomyrelative<-read.xlsx("data/private/LEFSE.xlsx")
+#Absolutetaxa<-read.xlsx("data/private/LEFSE.xlsx")
+taxonomyrelativeAS<-subset(taxonomyrelative, (BodySite=="abdomen"&(SampleLabel=="S"|SampleLabel=="AS"|SampleLabel=="PREA")))
+taxonomyrelativeAS<-taxonomyrelativeAS[,-c(2:7,9:28)]
+taxonomyrelativeAS$SampleLabel<-factor(taxonomyrelativeAS$SampleLabel, levels=c("PREA","AS","S"), labels=c("PREA","S","S"))
+taxonomyrelativeASt<-t(taxonomyrelativeAS)
+taxonomyrelativeASt<-taxonomyrelativeASt[c(2,1,3:nrow(taxonomyrelativeASt)),]
+write.table(taxonomyrelativeASt,"results/private/taxonomyrelativeAS.txt",quote=FALSE,sep="\t",col.names = FALSE)
+Chosengroups<-read.table("data/private/taxonomyrelativeAS.LEFSE.txt", sep="\t",header=F)
+colnames(Chosengroups)<-c("Taxa","LD","Group","LD2","P-value")
+Chosengroups<-Chosengroups[c(Chosengroups$Group=="PREA"|Chosengroups$Group=="S"),]
+d<-colnames(taxonomyrelativeAS)
+d2<-gsub("\\=","",d)
+colnames(taxonomyrelativeAS)<-d2
+select<-Chosengroups$Taxa
+select2<-gsub("\\.","\\|",select)
+select2<-gsub("_\\|","|",select2)
+select3<-grep("f__",select2)
+select4<-select2[select3]
+select4[3]<-"k__Bacteria|p__Firmicutes|c__Clostridia|o__Clostridiales|f__[Tissierellaceae]"
+taxonomyrelativeASfinal<-taxonomyrelativeAS[,select4]
+tlabels<-colnames(taxonomyrelativeASfinal)
+fam<-strsplit(tlabels,"f__")
+famvector<-as.vector("")
+for (i in 1:length(fam)){
+  colns<-fam[[i]][2]
+  famvector[i]<-colns
+}
+colnames(taxonomyrelativeASfinal)<-famvector
+taxonomyrelativeASfinal<-cbind(taxonomyrelativeAS$SampleID,taxonomyrelativeAS$SampleLabel,taxonomyrelativeASfinal)
+colnames(taxonomyrelativeASfinal)[1:2]<-c("SampleID","SampleLabel")
+taxonomyrelativeASfinal<-taxonomyrelativeASfinal[order(taxonomyrelativeASfinal$SampleLabel),]
+taxonomyrelativeASfinal$SampleID<-factor(taxonomyrelativeASfinal$SampleID, levels=taxonomyrelativeASfinal$SampleID)
+melted<-melt(taxonomyrelativeASfinal, id.vars=colnames(taxonomyrelativeASfinal)[1:2])
+Fig12LefseA<-ggplot(melted, aes(x=SampleLabel, y=value))+geom_jitter(width=0.2)+facet_grid(~variable)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_bw()
+Fig12LefseB<-ggplot(melted, aes(x=SampleID, y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable)+theme_bw()
+ggsave(plot=Fig12LefseA, file="results/private/Fig12LefseA.pdf", width=11, height=8.5)
+ggsave(plot=Fig12LefseB, file="results/private/Fig12LefseB.pdf", width=11, height=8.5)
+
+#Fig11
+taxonomyrelative<-read.xlsx("data/private/LEFSE.xlsx")
+#Absolutetaxa<-read.xlsx("data/private/LEFSE.xlsx")
+taxonomyrelativeSCF<-subset(taxonomyrelative, (SampleLabel=="SCF1"|SampleLabel=="SCF2"))
+taxonomyrelativeSCF<-taxonomyrelativeSCF[,-c(2:7,9:28)]
+taxonomyrelativeSCF$SampleLabel<-factor(taxonomyrelativeSCF$SampleLabel, levels=c("SCF1","SCF2"), labels=c("SCF1","SCF2"))
+taxonomyrelativeSCFt<-t(taxonomyrelativeSCF)
+taxonomyrelativeSCFt<-taxonomyrelativeSCFt[c(2,1,3:nrow(taxonomyrelativeSCFt)),]
+write.table(taxonomyrelativeSCFt,"results/private/taxonomyrelativeSCF.txt",quote=FALSE,sep="\t",col.names = FALSE)
+Chosengroups<-read.table("data/private/taxonomyrelativeSCF.LEFSE.txt", sep="\t",header=F)
+colnames(Chosengroups)<-c("Taxa","LD","Group","LD2","P-value")
+Chosengroups<-Chosengroups[c(Chosengroups$Group=="SCF1"|Chosengroups$Group=="SCF2"),]
+d<-colnames(taxonomyrelativeSCF)
+d2<-gsub("\\=","",d)
+colnames(taxonomyrelativeSCF)<-d2
+select<-Chosengroups$Taxa
+select2<-gsub("\\.","\\|",select)
+select2<-gsub("_\\|","|",select2)
+select3<-grep("f__",select2)
+select4<-select2[select3]
+#select4[3]<-"k__Bacteria|p__Firmicutes|c__Clostridia|o__Clostridiales|f__[Tissierellaceae]"
+taxonomyrelativeSCFfinal<-taxonomyrelativeSCF[,select4]
+tlabels<-colnames(taxonomyrelativeSCFfinal)
+fam<-strsplit(tlabels,"f__")
+famvector<-as.vector("")
+for (i in 1:length(fam)){
+  colns<-fam[[i]][2]
+  famvector[i]<-colns
+}
+colnames(taxonomyrelativeSCFfinal)<-famvector
+taxonomyrelativeSCFfinal<-cbind(taxonomyrelativeSCF$SampleID,taxonomyrelativeSCF$SampleLabel,taxonomyrelativeSCFfinal)
+colnames(taxonomyrelativeSCFfinal)[1:2]<-c("SampleID","SampleLabel")
+taxonomyrelativeSCFfinal<-taxonomyrelativeSCFfinal[order(taxonomyrelativeSCFfinal$SampleLabel),]
+taxonomyrelativeSCFfinal$SampleID<-factor(taxonomyrelativeSCFfinal$SampleID, levels=taxonomyrelativeSCFfinal$SampleID)
+melted<-melt(taxonomyrelativeSCFfinal, id.vars=colnames(taxonomyrelativeSCFfinal)[1:2])
+Fig11LefseA<-ggplot(melted, aes(x=SampleLabel, y=value))+geom_jitter(width=0.2)+facet_grid(~variable)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_bw()
+Fig11LefseB<-ggplot(melted, aes(x=SampleID, y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable)+theme_bw()
+ggsave(plot=Fig11LefseA, file="results/private/Fig11LefseA.pdf", width=11, height=8.5)
+ggsave(plot=Fig11LefseB, file="results/private/Fig11LefseB.pdf", width=11, height=8.5)
+
+
+#Fig13
+
+taxonomyrelative<-read.xlsx("data/private/LEFSE.xlsx")
+#Absolutetaxa<-read.xlsx("data/private/LEFSE.xlsx")
+taxonomyrelativeCS<-subset(taxonomyrelative, (SampleLabel=="PREC"|SampleLabel=="CS"))
+taxonomyrelativeCS<-taxonomyrelativeCS[,-c(2:7,9:28)]
+taxonomyrelativeCS$SampleLabel<-factor(taxonomyrelativeCS$SampleLabel, levels=c("PREC","CS"), labels=c("PREC","CS"))
+taxonomyrelativeCSt<-t(taxonomyrelativeCS)
+taxonomyrelativeCSt<-taxonomyrelativeCSt[c(2,1,3:nrow(taxonomyrelativeCSt)),]
+write.table(taxonomyrelativeCSt,"results/private/taxonomyrelativeCS.txt",quote=FALSE,sep="\t",col.names = FALSE)
+Chosengroups<-read.table("data/private/taxonomyrelativeCS.LEFSE.txt", sep="\t",header=F)
+colnames(Chosengroups)<-c("Taxa","LD","Group","LD2","P-value")
+Chosengroups<-Chosengroups[c(Chosengroups$Group=="CS"|Chosengroups$Group=="PREC"),]
+d<-colnames(taxonomyrelativeCS)
+d2<-gsub("\\=","",d)
+colnames(taxonomyrelativeCS)<-d2
+select<-Chosengroups$Taxa
+select2<-gsub("\\.","\\|",select)
+select2<-gsub("_\\|","|",select2)
+select3<-grep("f__",select2)
+select4<-select2[select3]
+#select4[3]<-"k__Bacteria|p__Firmicutes|c__Clostridia|o__Clostridiales|f__[Tissierellaceae]"
+taxonomyrelativeCSfinal<-taxonomyrelativeCS[,select4]
+tlabels<-colnames(taxonomyrelativeCSfinal)
+fam<-strsplit(tlabels,"f__")
+famvector<-as.vector("")
+for (i in 1:length(fam)){
+  colns<-fam[[i]][2]
+  famvector[i]<-colns
+}
+colnames(taxonomyrelativeCSfinal)<-famvector
+taxonomyrelativeCSfinal<-cbind(taxonomyrelativeCS$SampleID,taxonomyrelativeCS$SampleLabel,taxonomyrelativeCSfinal)
+colnames(taxonomyrelativeCSfinal)[1:2]<-c("SampleID","SampleLabel")
+taxonomyrelativeCSfinal<-taxonomyrelativeCSfinal[order(taxonomyrelativeCSfinal$SampleLabel),]
+taxonomyrelativeCSfinal$SampleID<-factor(taxonomyrelativeSCFfinal$SampleID, levels=taxonomyrelativeSCFfinal$SampleID)
+melted<-melt(taxonomyrelativeSCFfinal, id.vars=colnames(taxonomyrelativeCSfinal)[1:2])
+Fig13LefseA<-ggplot(melted, aes(x=SampleLabel, y=value))+geom_jitter(width=0.2)+facet_grid(~variable)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_bw()
+Fig13LefseB<-ggplot(melted, aes(x=SampleID, y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable)+theme_bw()
+
+ggsave(plot=Fig13LefseA, file="results/private/Fig13LefseA.pdf", width=11, height=8.5)
+ggsave(plot=Fig13LefseB, file="results/private/Fig13LefseB.pdf", width=11, height=8.5)
+
+```
+
+
+#Figure 11
+```{r crs-016}
+meta<-sample_data(ps_filtered2)
+All<-cbind(meta, Otucounts)
+All<-subset(All, c(SampleLabel=="SCF1"|SampleLabel=="SCF2"))
+Allrelatives<-cbind(meta, Oturelative)
+Allrelatives<-subset(Allrelatives, c(SampleLabel=="SCF1"|SampleLabel=="SCF2"))
+huecollist<-list()
+META<-All[,1:28]
+write.csv(META, "results/private/tmp2.txt")
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+OTUs<-All[,29:ncol(All)]
+write.csv(OTUs, "results/private/tmp1.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-c(1:2)]
+colnames(OTU)[1]<-"Sample.ID"
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="SampleLabel",
+                                        adj.formula=NULL,
+                                        #repeat.var="SD_DOL_Age_VisitNum",
+                                        longitudinal=F,
+                                        #random.formula="~1|Patient_Number",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+diffs<-longitudinal_comparison_test
+
+signifs<-subset(diffs$W.taxa)
+signifs<-subset(signifs, detected_0.6=="TRUE")
+otus<-as.vector(signifs$otu.names)
+relatives<-Allrelatives
+crs<-colnames(relatives)
+crs<-gsub(" ",".",crs)
+crs<-gsub(";",".",crs)
+crs<-gsub("=",".",crs)
+crs<-gsub("\\[","",crs)
+crs<-gsub("\\]","",crs)
+otus<-gsub("X\\.","",otus)
+otus<-gsub("\\.\\.",".",otus)
+otus<-gsub("\\.","",otus)
+colnames(relatives)<-crs
+r<-relatives[,otus]
+meta<-META
+All<-cbind(META,r)
+All<-All[order(All$SampleLabel),]
+All$Sample.ID<-factor(All$Sample.ID, levels=All$Sample.ID)
+colnames(All)[1]<-"Sample.ID"
+melted<-melt(All, id.vars=colnames(All)[1:29])
+melted$variable<-"Bacteroidaceae"
+#melted2<-splitmelted(melted)
+melted$SampleLabel<-factor(melted$SampleLabel, levels=c("SCF1","SCF2"),labels=c("Subcutaneous fat\nfirst incision","Subcutaneous fat\nafter closure"))
+Fig11a<-ggplot(melted,aes(x=Sample.ID,y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable)+theme(axis.text.x = element_text(angle=90))+theme_bw()+theme(axis.text.x = element_text(angle=90,size=4))+scale_fill_manual(values=c("Blue","Red"))+xlab("Group")+ylab("Relative Abundance")
+Fig11b<-ggplot(melted,aes(x=SampleLabel,y=value))+geom_jitter(colour="black",size=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+facet_wrap(~variable,nrow=2, scales="free")+theme_bw()+xlab("Group")+ylab("Relative Abundance")
+ggsave(plot=Fig11b, file="results/private/FigS2b.pdf", width=11, height=8.5)
+```
+
+#Fig12
+```{r crs-017}
+meta<-sample_data(ps_filtered2)
+All<-cbind(meta, Otucounts)
+All<-subset(All, c(SampleLabel=="PREA"|SampleLabel=="AS"|SampleLabel=="S"))
+All$SampleLabel[All$SampleLabel=="S"]<-"AS"
+Allrelatives<-cbind(meta, Oturelative)
+Allrelatives<-subset(Allrelatives, c(SampleLabel=="PREA"|SampleLabel=="AS"|SampleLabel=="S"))
+Allrelatives$SampleLabel[Allrelatives$SampleLabel=="S"]<-"AS"
+huecollist<-list()
+META<-All[,1:28]
+write.csv(META, "results/private/tmp2.txt")
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+OTUs<-All[,29:ncol(All)]
+select<-apply(OTUs, 2, function(x) sum(x)>0)
+OTUs<-OTUs[,select]
+write.csv(OTUs, "results/private/tmp1.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-c(1:2)]
+colnames(OTU)[1]<-"Sample.ID"
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="SampleLabel",
+                                        adj.formula=NULL,
+                                        #repeat.var="SD_DOL_Age_VisitNum",
+                                        longitudinal=F,
+                                        #random.formula="~1|Patient_Number",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+diffs<-longitudinal_comparison_test
+
+signifs<-subset(diffs$W.taxa)
+signifs<-subset(signifs, detected_0.6=="TRUE")
+otus<-as.vector(signifs$otu.names)
+relatives<-Allrelatives
+crs<-colnames(relatives)
+crs<-gsub(" ",".",crs)
+crs<-gsub(";",".",crs)
+crs<-gsub("=",".",crs)
+crs<-gsub("\\[","",crs)
+crs<-gsub("\\]","",crs)
+otus<-gsub("X\\.","",otus)
+otus<-gsub("\\.\\.",".",otus)
+otus<-gsub("\\.","",otus)
+colnames(relatives)<-crs
+r<-relatives[,otus]
+meta<-META
+All<-cbind(META,r)
+colnames(All)[1]<-"Sample.ID"
+All<-All[order(All$PostOpDay),]
+All$Sample.ID<-factor(All$Sample.ID, levels=All$Sample.ID)
+melted<-melt(All, id.vars=colnames(All)[1:29])
+#melted2<-splitmelted(melted)
+melted$SampleLabel<-factor(melted$SampleLabel, levels=c("PREA","AS"), labels=c("Presurgery visit","After surgery stay"))
+Fig12a<-ggplot(melted,aes(x=Sample.ID,y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable, scales="free")+theme(axis.text.x = element_text(angle=90))+theme_bw()+ggtitle("PREAS vs AS")+theme(axis.text.x = element_text(angle=90,size=4))+scale_fill_manual(values=c("Blue","Red"))+xlab("Group")+ylab("Relative Abundance")
+Fig12b<-ggplot(melted,aes(x=SampleLabel,y=value))+geom_jitter(colour="black",size=0.5,width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+facet_wrap(~variable,nrow=2, scales="free")+theme_bw()+xlab("Group")+ylab("Relative Abundance")
+ggsave(plot=Fig12a, file="results/private/Fig12a.pdf", width=11, height=8.5)
+ggsave(plot=Fig12b, file="results/private/Fig12b.pdf", width=11, height=8.5)
+```
+
+#Fig13
+```{r crs-018}
+meta<-sample_data(ps_filtered2)
+All<-cbind(meta, Otucounts)
+All<-subset(All, c(SampleLabel=="PREC"|SampleLabel=="CS"))
+Allrelatives<-cbind(meta, Oturelative)
+Allrelatives<-subset(Allrelatives, c(SampleLabel=="PREC"|SampleLabel=="CS"))
+huecollist<-list()
+META<-All[,1:28]
+write.csv(META, "results/private/tmp2.txt")
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+OTUs<-All[,29:ncol(All)]
+write.csv(OTUs, "results/private/tmp1.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-c(1:2)]
+colnames(OTU)[1]<-"Sample.ID"
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="SampleLabel",
+                                        adj.formula=NULL,
+                                        #repeat.var="SD_DOL_Age_VisitNum",
+                                        longitudinal=F,
+                                        #random.formula="~1|Patient_Number",
+                                        multcorr=1,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+diffs<-longitudinal_comparison_test
+signifs<-subset(diffs$W.taxa)
+signifs<-subset(signifs, detected_0.6=="TRUE")
+otus<-as.vector(signifs$otu.names)
+relatives<-Allrelatives
+crs<-colnames(relatives)
+crs<-gsub(" ",".",crs)
+crs<-gsub(";",".",crs)
+crs<-gsub("=",".",crs)
+crs<-gsub("\\[","",crs)
+crs<-gsub("\\]","",crs)
+otus<-gsub("X\\.","",otus)
+otus<-gsub("\\.\\.",".",otus)
+otus<-gsub("\\.","",otus)
+colnames(relatives)<-crs
+r<-relatives[,otus]
+meta<-META
+All<-cbind(META,r)
+colnames(All)[1]<-"Sample.ID"
+All<-All[order(All$PostOpDay),]
+All$Sample.ID<-factor(All$Sample.ID, levels=All$Sample.ID)
+melted<-melt(All, id.vars=colnames(All)[1:29])
+melted$variable<-"Moraxellaceae"
+#melted2<-splitmelted(melted)
+melted$SampleLabel<-factor(melted$SampleLabel, levels=c("PREC","CS"), labels=c("Presurgery Chest Swab","After Surgery Chest Swab"))
+Fig13a<-ggplot(melted,aes(x=Sample.ID,y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable, scales="free")+theme(axis.text.x = element_text(angle=90))+theme_bw()+ggtitle("PREC vs CS")+theme(axis.text.x = element_text(angle=90,size=4))+xlab("Group")+ylab("Relative Abundance")
+Fig13b<-ggplot(melted,aes(x=SampleLabel,y=value))+geom_jitter(colour="black",size=0.5,width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+facet_wrap(~variable,nrow=2, scales="free")+theme_bw()+ggtitle("PREC vs CS")+xlab("Group")+ylab("Relative Abundance")
+ggsave(plot=Fig13a, file="results/private/Fig13a.pdf", width=11, height=8.5)
+ggsave(plot=Fig13b, file="results/private/Fig13b.pdf", width=11, height=8.5)
+```
+
+#Combine Taxonomic plots
+```{r crs-019}
+Fig12new<-Fig12+ggtitle("A")+theme_classic()+theme(legend.position="none",axis.text.x=element_text(angle=90,size=6))+xlab("Post-operative Day")
+Fig13new<-Fig13+ggtitle("B")+theme_classic()+theme(legend.position="none",axis.text.x=element_text(angle=90,size=6))+xlab("Post-operative Day")
+Fig11new<-Fig11+ggtitle("C")+theme_classic()+theme(legend.position="none",axis.text.x=element_text(size=5))+xlab(NULL)
+qpnew<-qp+ggtitle("D")+theme_classic()+theme(legend.position="none",axis.text.x=element_text(angle=90,size=6))+xlab("Post-operative Day")
+pdf("results/private/Fig4.pdf",useDingbats = FALSE, width=11, height=8.5)
+grid.arrange(Fig12new,Fig13new,Fig11new,qpnew,widths=c(1,1,1,1,1,1,1,1),layout_matrix=rbind(c(1,1,1,1,1,1,1,1),c(2,2,3,3,3,4,4,4)))
+dev.off()
+```
+
+
+
+#Fig14- Complications
+#8,47,52,58
+
+```{r crs-020}
+PIDS <- readLines("data/private/complication_subjects.txt")
+`%notin%` <- Negate(`%in%`)
+ps_complicationsAbdomen<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(SampleLabel=="AS"|SampleLabel=="S"|SampleLabel=="PREA"|SampleLabel=="POSTA"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_complicationsAbdomen)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+metacomplications<-meta[meta$PatientID%in%PIDS,]
+metanocomplications<-meta[meta$PatientID %notin% PIDS,]
+metacomplications$Complications<-"Yes"
+metanocomplications$Complications<-"No"
+meta<-rbind(metacomplications,metanocomplications)
+wunifrac<-phyloseq::distance(ps_complicationsAbdomen,method="wunifrac")
+ord <- ordinate(ps_complicationsAbdomen, "PCoA", "wunifrac")
+colSums(ord$values)
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+bdiv$BodySite<-factor(bdiv$BodySite, levels=c("abdomen","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","stool"),labels=c("abdomen","gut","gut","gut"))
+l<-length(unique(bdiv$Description))
+cols<-iwanthue(9)
+Fig14a<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=Description, shape=BodySite))+geom_point(size=2)+scale_shape_manual(values=c(16,1))+scale_colour_manual(values=cols)+theme_classic()+facet_grid(~Complications)
+ggsave(plot=Fig14a, file="results/private/Fig14a.pdf", width=11, height=8.5)
+
+ps_complicationsChest<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(SampleLabel=="CS"|SampleLabel=="PREC"|SampleLabel=="POSTC"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_complicationsChest)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+metacomplications<-meta[meta$PatientID%in%PIDS,]
+metanocomplications<-meta[meta$PatientID %notin% PIDS,]
+metacomplications$Complications<-"Yes"
+metanocomplications$Complications<-"No"
+meta<-rbind(metacomplications,metanocomplications)
+wunifrac<-phyloseq::distance(ps_complicationsChest,method="wunifrac")
+ord <- ordinate(ps_complicationsChest, "PCoA", "wunifrac")
+colSums(ord$values)
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+#bdiv$BodySite<-factor(bdiv$BodySite, levels=c("abdomen","Colon_specimen_lumen_contents_swab","Colon_specimen_lumen_contents_tube","stool"),labels=c("abdomen","gut","gut","gut"))
+l<-length(unique(bdiv$Description))
+cols<-iwanthue(9)
+Fig14b<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=Description, shape=BodySite))+geom_point(size=2)+scale_shape_manual(values=c(16,1))+scale_colour_manual(values=cols)+theme_classic()+facet_grid(~Complications)
+ggsave(plot=Fig14b, file="results/private/Fig14b.pdf", width=11, height=8.5)
+
+ps_Allcomplications<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(PatientID%in%PIDS))%>%prune_taxa(taxa_sums(.) > 0, .)
+
+meta<-sample_data(ps_Allcomplications)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+
+ps_family <- ps_Allcomplications %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+
+ps_familyrelative <- ps_Allcomplications %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+
+
+Taxa<-tax_table(ps_familyrelative)[,5]
+Oturelative<-t(otu_table(ps_familyrelative))
+Otucounts<-t(otu_table(ps_family))
+colnames(Oturelative)<-Taxa
+colnames(Otucounts)<-Taxa
+
+select<-apply(Oturelative, 2, function(x) sum(x>0.07)/nrow(Oturelative))>0.01
+reduced<-Oturelative[,select]
+dim(reduced)
+rowSums(reduced)
+remain<-1-rowSums(reduced)
+reduced<-cbind(reduced,remain)
+All<-cbind(meta, reduced)
+cols<-iwanthue(n=dim(reduced)[2])
+melted<-melt(All, id.vars=colnames(All)[1:28])
+Fig14C<-ggplot(melted, aes(x=SampleID2,y=value, fill=variable))+geom_bar(stat="identity",width = 0.8, preserve = "single")+scale_fill_manual(values=cols)+theme_classic()+facet_wrap(~PatientID,scales="free")+theme(axis.text.x = element_text(angle=90))
+ggsave(plot=Fig14C, file="results/private/Fig14c.pdf", width=11, height=8.5)
+
+```
+#DESEQ compare
+```{r crs-021}
+diagdds = phyloseq_to_deseq2(kostic, ~ DIAGNOSIS)
+diagdds = DESeq(diagdds, test="Wald", fitType="parametric")
+```
+
+
+
+#Additional Clinical comparisons
+```{r crs-022}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+AbFecal<-ps_rare%>%subset_samples(BodySite=="abdomen"&(SampleLabel=="AS"|SampleLabel=="S"))
+Allsamplesunifrac<-phyloseq::distance(AbFecal,method="wunifrac")
+tests<-as.list("")
+gplotlist<-as.list("")
+meta<-sample_data(AbFecal)
+testthese<-c(2,5,10,11,12,13,14)
+meta<-as.data.frame(meta)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+for (x in testthese){
+q<-""
+varname<-colnames(meta)[x]
+print(varname)
+ad<-adonis2(Allsamplesunifrac~meta[,x],data=meta)
+print(ad)
+#print(c)
+mod<-betadisper(Allsamplesunifrac, meta[,x], type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+var<-paste0(varname)
+#q<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=varname))+geom_point()+theme_classic()+stat_ellipse()
+tests[[varname]]<-list(name=varname,adonis=ad,dispersion=mod,anova=an,permuttest=pmod,mod.HSD=mod.HSD)
+gplotlist[[varname]]<-q
+}
+```
+
+```{r crs-023}
+pdf("results/private/CRSarsordinations.pdf")
+for (i in 2:7){
+#if ((tests[[i]][["adonis"]]$`Pr(>F)`[1] <0.05)&(tests[[i]][["permuttest"]]$tab$`Pr(>F)`[1]<0.05)){
+if ((tests[[i]][["adonis"]]$`Pr(>F)`[1] <0.05)){
+  print (tests[[i]][["name"]])
+  print (tests[[i]][["adonis"]])
+  print ("Permdisp")
+  print (tests[[i]][["permuttest"]]$tab$`Pr(>F)`[1])
+  name<-(tests[[i]][["name"]])
+  adonises<-tests[[i]][["adonis"]]$`Pr(>F)`[1]
+  adonises<-paste0("Adonis p-value:",adonises)
+  plot(tests[[i]][["dispersion"]],main=name)
+  text(x=0.15,y=0.3, labels=adonises)
+}
+}
+dev.off()
+
+AbFecal<-ps_rare%>%subset_samples(BodySite=="abdomen"&(SampleLabel=="AS"|SampleLabel=="S")&(Neoadjuvant=="no"|Neoadjuvant=="yes"))
+Allsamplesunifrac<-phyloseq::distance(AbFecal,method="wunifrac")
+tests<-as.list("")
+gplotlist<-as.list("")
+meta<-sample_data(AbFecal)
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+ad<-adonis2(Allsamplesunifrac~Neoadjuvant,data=meta)
+print(ad)
+#print(c)
+mod<-betadisper(Allsamplesunifrac, meta[,x], type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+#dev.off()
+
+#Copd<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=ED_steroids))+geom_point()+theme_classic()+scale_color_manual(values=c("Black","Red","Blue"))+stat_ellipse()
+
+```
+#Additional Figure Enterobacteriaceae abundance vs count
+```{r crs-024}
+Relativetaxa<-read.xlsx("data/private/Relativeabundancefamilies.xlsx")
+Abundanttaxa<-read.xlsx("data/private/Abundancefamilies.xlsx")
+Sums<-rowSums(Abundanttaxa[30:ncol(Abundanttaxa)])
+Rel<-cbind(Relativetaxa$Sample.ID,Relativetaxa$Enterobacteriaceae,Abundanttaxa$Sample.ID,Abundanttaxa$Enterobacteriaceae,Sums)
+Rel<-as.matrix(Rel)
+Rel<-as.data.frame(Rel)
+Rel<-Rel[,-3]
+rownames(Rel)<-Rel[,1]
+Rel<-Rel[,-1]
+Rel2<-apply(Rel,2, function(x) as.numeric(x))
+Rel2<-as.data.frame(Rel2)
+Rl<-ggplot(Rel2, aes(x=V2, y=Sums))+geom_point()+scale_y_log10()
+```
+
+#DESEQ
+```{r crs-025}
+#Fig11
+ps_familySCF<-ps_filtered2%>%subset_samples((SampleLabel=="SCF1"|SampleLabel=="SCF2"))%>%prune_taxa(taxa_sums(.) > 0, .)
+diagdds = phyloseq_to_deseq2(ps_familySCF, ~ SampleLabel)
+# calculate geometric means prior to estimate size factors
+gm_mean = function(x, na.rm=TRUE){
+  exp(sum(log(x[x > 0]), na.rm=na.rm) / length(x))
+}
+geoMeans = apply(counts(diagdds), 1, gm_mean)
+diagdds = estimateSizeFactors(diagdds, geoMeans = geoMeans)
+diagdds = DESeq(diagdds, fitType="local")
+
+res = results(diagdds, cooksCutoff = FALSE)
+alpha = 0.05
+sigtab = res[which(res$padj < alpha), ]
+sigtab = cbind(as(sigtab, "data.frame"), as(tax_table(ps_familySCF)[rownames(sigtab), ], "matrix"))
+head(sigtab)
+
+theme_set(theme_bw())
+scale_fill_discrete <- function(palname = "Set1", ...) {
+    scale_fill_brewer(palette = palname, ...)
+}
+# Phylum order
+x = tapply(sigtab$log2FoldChange, sigtab$Phylum, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Phylum = factor(as.character(sigtab$Phylum), levels=names(x))
+# Genus order
+x = tapply(sigtab$log2FoldChange, sigtab$Family, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Family = factor(as.character(sigtab$Family), levels=names(x))
+deseq11<-ggplot(sigtab, aes(x=Genus, y=log2FoldChange, color=Phylum)) + geom_point(size=6) + 
+  theme(axis.text.x = element_text(angle = -90, hjust = 0, vjust=0.5))
+
+#Fig12
+ps_familyAS<-ps_filtered2%>%subset_samples(BodySite=="abdomen"&(SampleLabel=="PREA"|SampleLabel=="AS"|SampleLabel=="S"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_familyAS)
+meta$SampleLabel<-gsub("AS","S",meta$SampleLabel,fixed="TRUE")
+sample_data(ps_familyAS)<-meta
+diagdds = phyloseq_to_deseq2(ps_familyAS, ~ Description)
+# calculate geometric means prior to estimate size factors
+gm_mean = function(x, na.rm=TRUE){
+  exp(sum(log(x[x > 0]), na.rm=na.rm) / length(x))
+}
+geoMeans = apply(counts(diagdds), 1, gm_mean)
+diagdds = estimateSizeFactors(diagdds, geoMeans = geoMeans)
+diagdds = DESeq(diagdds, fitType="local")
+
+res = results(diagdds, cooksCutoff = FALSE)
+alpha = 0.05
+sigtab = res[which(res$padj < alpha), ]
+sigtab = cbind(as(sigtab, "data.frame"), as(tax_table(ps_familyAS)[rownames(sigtab), ], "matrix"))
+head(sigtab)
+
+library("ggplot2")
+theme_set(theme_bw())
+scale_fill_discrete <- function(palname = "Set1", ...) {
+    scale_fill_brewer(palette = palname, ...)
+}
+# Phylum order
+x = tapply(sigtab$log2FoldChange, sigtab$Phylum, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Phylum = factor(as.character(sigtab$Phylum), levels=names(x))
+# Genus order
+x = tapply(sigtab$log2FoldChange, sigtab$Family, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Family = factor(as.character(sigtab$Family), levels=names(x))
+deseq12<-ggplot(sigtab, aes(x=Family, y=log2FoldChange, color=Phylum)) + geom_point(size=6) + 
+  theme(axis.text.x = element_text(angle = -90, hjust = 0, vjust=0.5))
+
+#Fig13
+ps_family<-ps_filtered2%>%subset_samples(BodySite=="chest"&(SampleLabel=="PREC"|SampleLabel=="CS"))%>%prune_taxa(taxa_sums(.) > 0, .)
+diagdds = phyloseq_to_deseq2(ps_familyAS, ~ SampleLabel)
+# calculate geometric means prior to estimate size factors
+gm_mean = function(x, na.rm=TRUE){
+  exp(sum(log(x[x > 0]), na.rm=na.rm) / length(x))
+}
+geoMeans = apply(counts(diagdds), 1, gm_mean)
+diagdds = estimateSizeFactors(diagdds, geoMeans = geoMeans)
+diagdds = DESeq(diagdds, fitType="local")
+
+res = results(diagdds, cooksCutoff = FALSE)
+alpha = 0.05
+sigtab = res[which(res$padj < alpha), ]
+sigtab = cbind(as(sigtab, "data.frame"), as(tax_table(ps_family)[rownames(sigtab), ], "matrix"))
+head(sigtab)
+
+library("ggplot2")
+theme_set(theme_bw())
+scale_fill_discrete <- function(palname = "Set1", ...) {
+    scale_fill_brewer(palette = palname, ...)
+}
+# Phylum order
+x = tapply(sigtab$log2FoldChange, sigtab$Phylum, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Phylum = factor(as.character(sigtab$Phylum), levels=names(x))
+# Genus order
+x = tapply(sigtab$log2FoldChange, sigtab$Genus, function(x) max(x))
+x = sort(x, TRUE)
+sigtab$Genus = factor(as.character(sigtab$Genus), levels=names(x))
+deseq13<-ggplot(sigtab, aes(x=Genus, y=log2FoldChange, color=Phylum)) + geom_point(size=6) + 
+  theme(axis.text.x = element_text(angle = -90, hjust = 0, vjust=0.5))
+```
+
+#ANCOM LONGITUDINAL
+```{r crs-026}
+meta<-sample_data(ps_filtered2)
+All<-cbind(meta, Otucounts)
+All<-subset(All, BodySite=="abdomen"|BodySite=="chest")
+All$SampleLabel[All$SampleLabel=="S"]<-"AS"
+Allrelatives<-cbind(meta, Oturelative)
+Allrelatives<-subset(Allrelatives, BodySite=="abdomen"|BodySite=="chest")
+Allrelatives$SampleLabel[Allrelatives$SampleLabel=="S"]<-"AS"
+All$PostOpDay<-as.numeric(All$PostOpDay)
+huecollist<-list()
+META<-All[,1:28]
+write.csv(META, "results/private/tmp2.txt")
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+OTUs<-All[,29:ncol(All)]
+select<-apply(OTUs, 2, function(x) sum(x)>0)
+OTUs<-OTUs[,select]
+write.csv(OTUs, "results/private/tmp1.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-c(1:2)]
+colnames(OTU)[1]<-"Sample.ID"
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=T,
+                                        repeated=T,
+                                        main.var="BodySite",
+                                        adj.formula="PatientID",
+                                        repeat.var="PostOpDay",
+                                        longitudinal=T,
+                                        random.formula="~1|PatientID",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+diffs<-longitudinal_comparison_test
+
+signifs<-subset(diffs$W.taxa)
+signifs<-subset(signifs, detected_0.6=="TRUE")
+otus<-as.vector(signifs$otu.names)
+relatives<-Allrelatives
+crs<-colnames(relatives)
+crs<-gsub(" ",".",crs)
+crs<-gsub(";",".",crs)
+crs<-gsub("=",".",crs)
+crs<-gsub("\\[","",crs)
+crs<-gsub("\\]","",crs)
+otus<-gsub("X\\.","",otus)
+otus<-gsub("\\.\\.",".",otus)
+otus<-gsub("\\.","",otus)
+colnames(relatives)<-crs
+r<-relatives[,otus]
+meta<-META
+All<-cbind(META,r)
+colnames(All)[1]<-"Sample.ID"
+All<-All[order(All$PostOpDay),]
+All$Sample.ID<-factor(All$Sample.ID, levels=All$Sample.ID)
+melted<-melt(All, id.vars=colnames(All)[1:29])
+#melted2<-splitmelted(melted)
+melted$SampleLabel<-factor(melted$SampleLabel, levels=c("PREA","AS"), labels=c("Presurgery visit","After surgery stay"))
+Fig12a<-ggplot(melted,aes(x=Sample.ID,y=value,fill=SampleLabel))+geom_bar(stat="identity")+facet_wrap(~variable, scales="free")+theme(axis.text.x = element_text(angle=90))+theme_bw()+ggtitle("PREAS vs AS")+theme(axis.text.x = element_text(angle=90,size=4))+scale_fill_manual(values=c("Blue","Red"))+xlab("Group")+ylab("Relative Abundance")
+Fig12b<-ggplot(melted,aes(x=SampleLabel,y=value))+geom_jitter(colour="black",size=0.5,width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+facet_wrap(~variable,nrow=2, scales="free")+theme_bw()+xlab("Group")+ylab("Relative Abundance")
+```
+
+#QPCR
+#Figure 5B
+```{r crs-027}
+pcr<-read.table("data/private/Propionibacterium_data.txt", sep="\t", header=T)
+colnames(pcr)[1]<-"SampleID2"
+meta<-sample_data(ps)
+qpcr<-inner_join(meta,pcr,by="SampleID2")
+qpcr<-subset(qpcr, BodySite=="abdomen"|BodySite=="chest")
+Fig5B<-ggplot(qpcr, aes(x=as.numeric(PostOpDay),y=Propionibacterium))+geom_point()+geom_smooth(method="loess")+facet_grid(~BodySite)+ylim(0,175730.8)+xlim(-2,45)+ylim(0,50000)+theme_bw()+ggtitle("B")+xlab("Post-operative Date")
+```
+
+#Splines
+```{r crs-028}
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(SampleLabel=="SCF1"|SampleLabel=="SCF2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+select<-c("Bacteroidaceae","Lachnospiraceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+melted$Description<-factor(melted$Description, levels=c("SubcutaneousFat-afterincision","SubcutaneousFat-afterclosure"),labels=c("Subcutaneous Fat\nafterincision","Subcutaneous Fat\nafter closure"))
+melted<-subset(melted, variable%in%select)
+Fig5D<-ggplot(melted, aes(x=Description,y=value))+geom_jitter(width=0.1)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+ggtitle("D")+theme(legend.position="none")+facet_grid(~variable)+ylim(0,1)+theme_bw()+ylab("Relative Abundance")
+hues<-iwanthue(n=80)
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(BodySite=="abdomen")%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_abdomenfamily<-ps_abdomenfamily%>%subset_samples(SampleLabel!="DSA2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()+geom_spline(aes(x = as.numeric(PostOpDay), y = Enterobacteriaceae))
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+select<-c("Enterobacteriaceae","Corynebacteriaceae","Moraxellaceae","Micrococcaceae")
+#select2<-c("Bacteroidaceae","Lachnospiraceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+melted<-subset(melted, variable%in%select2)
+Ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+cory<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Corynebacteriaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Corynebacteriaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+Staph<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Staphylococcaceae,colour=PatientID))+geom_line()+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Staphylococcaceae,size=5),stat="spline",inherit.aes = FALSE)+scale_colour_manual(values=colv)
+
+hues<-iwanthue(n=80)
+Fig5A<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=PostOpDay,y=value,size=5),stat="spline",inherit.aes = FALSE)+facet_grid(~variable)+scale_colour_manual(values=hues)+ggtitle("A")+theme(legend.position="none")+ylim(0,1)+theme_bw()+theme(legend.position = "none")+ylab("Relative Abundance")+xlab("Post-operative Date")
+
+ps_abdomenfamily<-ps_familyrelative%>%subset_samples(BodySite=="chest")%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_abdomenfamily<-ps_abdomenfamily%>%subset_samples(SampleLabel!="DSA2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomenfamily)
+OTUS<-otu_table(ps_abdomenfamily)
+OTUS<-t(OTUS)
+taxnames<-tax_table(ps_abdomenfamily)[,5]
+colnames(OTUS)<-taxnames
+csums<-colSums(OTUS)
+sort(csums)
+All<-cbind(meta,OTUS)
+#ent<-ggplot(All, aes(x=as.numeric(PostOpDay),y=Enterobacteriaceae, group=PatientID,colour=PatientID))+xlim(-4,10)+geom_line()+geom_spline(aes(x = as.numeric(PostOpDay), y = Enterobacteriaceae))
+plength<-length(unique(All$PatientID))
+colv<-iwanthue(n=67)
+All$PostOpDay<-as.numeric(All$PostOpDay)
+All$PostOpDay[All$PostOpDay==45]<-30
+All<-subset(All,((PostOpDay<5)|(PostOpDay>15)))
+All<-as.data.frame(All)
+melted<-melt(All, id.vars=colnames(All)[1:28])
+melted<-subset(melted, variable=="Moraxellaceae")
+#All<-All[-c(All$PostOpDay>5&All$PostOpDay<16),]
+Fig5C<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=PostOpDay,y=value,size=0.5),stat="spline",inherit.aes = FALSE)+facet_grid(~variable)+scale_colour_manual(values=hues)+theme(legend.position =NULL)+ggtitle("C")+ylim(0,1)+theme_bw()+theme(legend.position="none")+ylab("Relative Abundance")+xlab("Post-operative Date")
+
+pdf("results/private/Figure5.pdf",width=11,height=8.5)
+grid.arrange(Fig5A,Fig5B,Fig5C,Fig5D,layout_matrix=rbind(c(1,1,1,1),c(2,3,4,4)),ncol=4)
+dev.off()
+
+```
+
+#Taxonomic Summary Plot
+
+```{r crs-029}
+relativeabundances<-t(otu_table(ps_familyrelative))
+meta<-sample_data(ps_familyrelative)
+taxfamily<-tax_table(ps_familyrelative)
+taxsummaryall<-relativeabundances
+colnames(taxsummaryall)<-taxfamily[,5]
+taxsummaryall<-as.matrix(taxsummaryall)
+taxsummaryall<-as.data.frame(taxsummaryall)
+
+Summaryplot<-function(patient,bodysite){
+  mat<-subset(taxsummaryall,PatientID==patient)
+  mat2<-subset(mat,SampleLabel%in%bodysite)
+  matcountsonly<-mat2[,-c(1:28)]
+  select<-apply(matcountsonly,2,function(x) (mean(x))>0.05)
+  matcountsonly<-matcountsonly[,select]
+  out<-cbind(mat2[,1:28],matcountsonly)
+  out$Remain<-1-rowSums(matcountsonly)
+  rownames(out)<-out$SampleID2
+  print(out)
+}
+
+case_b<-Summaryplot(case_ids[["case_b"]],c("S","POSTA"))
+
+select<-apply(taxsummaryall,2,function(x) sum(x>0.01)>15)
+taxsummaryselect<-taxsummaryall[,select]
+huecollist<-iwanthue(n=54)
+names(huecollist)<-colnames(taxsummaryselect)
+taxsummaryall<-cbind(meta,taxsummaryselect)
+taxsummaryallab<-subset(taxsummaryall, SampleLabel=="PREA"|SampleLabel=="S"|SampleLabel=="DSA1",SampleLabel=="POSTA")
+
+Avgplot<-function(x){
+  mat<-subset(taxsummaryall,PostOpDay==x)
+  matcountsonly<-mat[,-c(1:28)]
+  avg<-colMeans(matcountsonly)
+  out<-sort(avg)
+  print(out)
+}
+
+labellist<-c("-2","0","1","2","3","4")
+
+avglist<-list("")
+
+for (i in labellist){
+  q<-q+1
+  avglist[[i]]<-Avgplot(i)
+}
+
+for (i in labellist){
+  select<-avglist[[i]]>0.001
+  avglist[[i]][select]
+}
+
+avglist<-avglist[-1]
+avgdf<-do.call("rbind", avglist)
+
+melted<-melt(avgdf)
+a<-ggplot(melted, aes(x=Var1, y=value, fill=Var2))+geom_area()+scale_fill_manual(values=huecollist)
+
+#Wound
+taxsummaryallwound<-subset(taxsummaryall, PatientID == case_ids[["case_a"]])
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+melted<-melt(taxsummaryallwound, id.vars=colnames(taxsummaryallwound)[1:28])
+g<-ggplot(melted, aes(x=SampleID2,y=value,fill=variable))+geom_bar(stat="identity")+scale_fill_manual(values=huecollist)+facet_wrap(~BodySite,scales="free")+theme(axis.text.x = element_text(angle=90,size=2))
+
+
+#bodysite<-c("PREA","S","POSTA","W")
+
+
+
+```
+
+```{r crs-030}
+ots<-otu_table(ps_filtered2)
+ps_family <- ps_filtered2 %>%
+  tax_glom(taxrank = "Genus") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+
+ps_familyrelative <- ps_filtered2 %>%
+  tax_glom(taxrank = "Genus") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+
+ots<-otu_table(ps_familyrelative)
+gen<-tax_table(ps_familyrelative)[,6]
+ots<-t(ots)
+colnames(ots)<-gen
+
+meta<-sample_data(ps_abdomen)
+meta$SampleLabel<-gsub("AS","S",meta$SampleLabel)
+sample_data(ps_abdomen)<-meta
+GP.chl <- subset_taxa(ps_abdomen, Order=="Pseudomonadales")
+pt<-plot_tree(GP.chl, color="SampleLabel", shape="Genus", label.tips="Species", size="abundance", plot.margin=0.6)
+```
+
+
+#Plot distances over time per sample
+
+```{r crs-031}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(SampleLabel=="AS"|SampleLabel=="S"|SampleLabel=="PREA"|SampleLabel=="POSTA"|SampleLabel=="DSA1"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+tmp<-subset(meta,SampleLabel="PREA")
+patients<-unique(tmp$PatientID)
+patients <- patients[!patients %in% exclusions$abdomen_subjects]
+
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_abdomen%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREA"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-10
+resdataabdomen<-resdata
+a<-ggplot(resdata, aes(x=as.numeric(PostOpDay), y=Value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Value,size=5),stat="spline",inherit.aes = FALSE)
+
+ps_chest<-ps_rare%>%subset_samples(BodySite=="chest"&(Gender=="M"|Gender=="F")&(SampleLabel=="CS"|SampleLabel=="PREC"|SampleLabel=="POSTC"|SampleLabel=="DSC"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_chest)
+tmp<-subset(meta,SampleLabel="PREC")
+patients<-unique(tmp$PatientID)
+# Optional abdomen exclusions not applied in chest analysis.
+patients <- patients[!patients %in% exclusions$chest_subjects]
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_chest%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREC"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-10
+reschest<-resdata
+chestab<-rbind(resdataabdomen,reschest)
+distforpreclinic<-ggplot(chestab, aes(x=as.numeric(PostOpDay),y=Value, colour=BodySite))+geom_jitter(width=0.1)+geom_smooth(se=FALSE)+theme_classic()+scale_colour_manual(values=c("red","black"))+scale_x_continuous(breaks=c(-2:10))+xlab("Post Surgery Day")+ylab("Distance from Pre-clinic Visit Sample")
+ggplotly(distforpreclinic)
+ggsave(plot=distforpreclinic,file="results/private/distfrompreclinic.pdf",width=11,height=8.5)
+```
+
+#Summarize samples
+```{r crs-032}
+meta<-read.xlsx("data/private/metadata.xlsx")
+sumpatients<-function(x){
+  meta2<-subset(meta, SampleLabel==x)
+  patnumbers<-unique(meta2$PatientID)
+  print(length(patnumbers))
+}
+
+sumpatients("PREC")
+print(dim(j))
+```
+
+```{r crs-033}
+ots<-otu_table(ps_filtered2)
+#ps_family <- ps_filtered2 %>%
+#  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+#  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+
+#ps_familyrelative <- ps_filtered2 %>%
+ # tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+#  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+
+
+ots<-otu_table(ps_familyrelative)
+fam<-tax_table(ps_familyrelative)[,5]
+ots<-t(ots)
+colnames(ots)<-fam
+meta<-sample_data(ps_familyrelative)
+meta$SampleLabel<-gsub("AS","S",meta$SampleLabel)
+sample_data(ps_abdomen)<-meta
+All<-cbind(meta, ots)
+All<-subset(All, BodySite=="abdomen"|BodySite=="chest"|BodySite=="fecal"|SampleLabel=="LCS")
+All<-All[(All$Enterococcaceae)>0.01,]
+cols<-rep("#030303",239)
+cols<-as.vector(cols)
+names(cols)<-colnames(All)
+cols<-cols[-c(1:28)]
+cols[18]<-"red"
+names(cols)[c(1:17,19:211)]<-"other"
+colnames(All)[c(29:45,47:ncol(All))]<-"other"
+All<-All[order(as.numeric(All$PatientID)),]
+All$PatientID<-factor(All$PatientID, levels=unique(All$PatientID))
+Entmelted<-melt(All, id.vars=c(1:28))
+Entmelted<-subset(Entmelted,variable=="Enterococcaceae")
+Entmeltedab<-subset(Entmelted, BodySite=="abdomen")
+Entallab<-ggplot(Entmeltedab, aes(x=as.numeric(PostOpDay),y=value))+geom_bar(stat="identity",fill="navyblue")+facet_wrap(~as.factor(PatientID))+ylim(0,1)+theme_bw()
+qab<-ggplot(Entmeltedab, aes(x=as.numeric(PostOpDay), y=as.factor(PatientID)))+geom_point((aes(size = value,colour="navyblue")))+theme_bw()+facet_wrap(~BodySite)
+ggsave(plot=Entallab, file="results/private/FigS3.pdf", width=11, height=8.5)
+
+Entmeltedc<-subset(Entmelted, BodySite=="chest")
+Entallc<-ggplot(Entmeltedc, aes(x=as.numeric(PostOpDay),y=value))+geom_bar(stat="identity",fill="navyblue")+facet_wrap(~as.factor(PatientID))+ylim(0,1)+theme_bw()
+qc<-ggplot(Entmeltedc, aes(x=as.numeric(PostOpDay), y=as.factor(PatientID)))+geom_point((aes(size = value,colour="navyblue")))+theme_bw()+facet_wrap(~BodySite)
+
+
+Entmelted<-melt(All, id.vars=c(1:28))
+Entmelted<-subset(Entmelted,variable=="Enterococcaceae")
+EntmeltedF<-subset(Entmelted, SampleLabel=="F")
+EntallF<-ggplot(EntmeltedF, aes(x=as.numeric(PostOpDay),y=value))+geom_bar(stat="identity",fill="navyblue")+facet_wrap(~PatientID)+ylim(0,1)+theme_bw()
+qF<-ggplot(EntmeltedF, aes(x=as.numeric(PostOpDay), y=as.factor(PatientID)))+geom_point((aes(size = value,colour="navyblue")))+theme_bw()
+
+cancerlist<-list("")
+
+for (i in Entpatients){
+  #print(i)
+  j<-subset(All, PatientID==i)
+  print(j)
+  cancerlist[[i]]<-j
+}
+
+for (i in Entpatients){
+  print (cancerlist[[i]]$PatientID)
+  print (cancerlist[[i]]$Cancer)
+}
+
+
+Entpatients<-(unique(Entmelted$PatientID))
+All2<-All[All$PatientID%in%Entpatients,]
+All2<-subset(All2, BodySite=="abdomen")
+
+```
+
+#Generateplot function
+```{r crs-034}
+ots<-otu_table(ps_familyrelative)
+fam<-tax_table(ps_familyrelative)[,5]
+ots<-t(ots)
+meta<-sample_data(ps_familyrelative)
+colnames(ots)<-fam
+select<-apply(ots,2,function(x) sum(x>0.02)/nrow(ots))>0.05
+ots<-ots[,select]
+All<-cbind(meta,ots)
+Plotpatient<-function(x){
+  j<-subset(All, PatientID==x)
+  j<-subset(j, SampleLabel!="DSA2")
+  #print(j)
+  huecols<-iwanthue(n=50)
+  melted<-melt(j, id.vars=colnames(j)[1:28])
+  pl<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_bar(stat="identity")+scale_fill_manual(values=huecols)+facet_grid(~BodySite,scales="free")
+  return(pl)
+}
+
+meta<-sample_data(ps_familyrelative)
+meta$SampleLabel<-gsub("AS","S",meta$SampleLabel)
+sample_data(ps_abdomen)<-meta
+All<-cbind(meta, ots)
+All<-subset(All, BodySite=="abdomen"|BodySite=="chest"|BodySite=="fecal")
+
+```
+
+
+```{r crs-035}
+ps_familyrelative<-ps_familyrelative%>%subset_samples(Gender=="M"|Gender=="F")
+relativeabundances<-t(otu_table(ps_familyrelative))
+meta<-sample_data(ps_familyrelative)
+taxfamily<-tax_table(ps_familyrelative)[,5]
+taxfamily<-as.vector(taxfamily)
+taxsummaryall<-relativeabundances
+colnames(taxsummaryall)<-taxfamily
+taxsummaryall<-as.matrix(taxsummaryall)
+taxsummaryall<-as.data.frame(taxsummaryall)
+select<-apply(taxsummaryall,2,function(x) sum(x>0.01)>20)
+taxsummaryselect<-taxsummaryall[,select]
+huecollist<-iwanthue(n=54)
+names(huecollist)<-colnames(taxsummaryselect)
+taxsummaryall<-cbind(meta,taxsummaryselect)
+taxsummaryallab<-subset(taxsummaryall, SampleLabel=="PREA"|SampleLabel=="S"|SampleLabel=="DSA1",SampleLabel=="POSTA")
+
+Avgplot<-function(x){
+  mat<-subset(taxsummaryall,PostOpDay==x)
+  matcountsonly<-mat[,-c(1:28)]
+  avg<-colMeans(matcountsonly)
+  out<-sort(avg)
+  print(out)
+}
+
+labellist<-c("-2","0","1","2","3","4")
+
+avglist<-list("")
+
+for (i in labellist){
+  q<-q+1
+  avglist[[i]]<-Avgplot(i)
+}
+
+for (i in labellist){
+  select<-avglist[[i]]>0.001
+  avglist[[i]][select]
+}
+
+avglist<-avglist[-1]
+avgdf<-do.call("rbind", avglist)
+
+melted<-melt(avgdf)
+a<-ggplot(melted, aes(x=Var1, y=value, fill=Var2))+geom_area()+scale_fill_manual(values=huecollist)
+
+#Wound
+taxsummaryallwound<-subset(taxsummaryall, PatientID == case_ids[["case_a"]])
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+melted<-melt(taxsummaryallwound, id.vars=colnames(taxsummaryallwound)[1:28])
+g<-ggplot(melted, aes(x=SampleID2,y=value,fill=variable))+geom_bar(stat="identity")+scale_fill_manual(values=huecollist)+facet_wrap(~BodySite,scales="free")+theme(axis.text.x = element_text(angle=90,size=2))
+
+Summaryplot<-function(patient,bodysite){
+  mat<-subset(taxsummaryall,PatientID==patient)
+  mat2<-subset(mat,SampleLabel%in%bodysite)
+  matcountsonly<-mat2[,-c(1:28)]
+  select<-apply(matcountsonly,2,function(x) (mean(x))>0.03)
+  matcountsonly<-matcountsonly[,select]
+  out<-cbind(mat2[,1:28],matcountsonly)
+  out$Remain<-1-rowSums(matcountsonly)
+  rownames(out)<-out$SampleID2
+  print(out)
+}
+
+generateplot<-function(x){
+  pat<-x
+  patcounts<-pat[,29:ncol(pat)]
+  Colsa<-sort(colSums(patcounts))
+  Colsans<-names(Colsa)
+  iw<-iwanthue(n=length(Colsans))
+  names(iw)<-colnames(patcounts)
+  melted<-melt(pat, id.vars=(colnames(pat)[1:28]))
+  opat<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+}
+
+generateplot2<-function(x){
+  pat<-x
+  patcounts<-pat[,29:ncol(pat)]
+  Colsa<-sort(colSums(patcounts))
+  Colsans<-names(Colsa)
+  iw<-iwanthue(n=length(Colsans))
+  names(iw)<-colnames(patcounts)
+  melted<-melt(pat, id.vars=(colnames(pat)[1:28]))
+  opat<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_bar(stat="identity")+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+}
+
+case_a<-Summaryplot(case_ids[["case_a"]],c("PREA","S","AS","POSTA","W","IL"))
+case_a_plot<-generateplot(case_a)
+
+case_b<-Summaryplot(case_ids[["case_b"]],c("PREA","S","AS","POSTA","W","IL"))
+case_b_plot<-generateplot(case_b)
+
+case_c<-Summaryplot(case_ids[["case_c"]],c("PREA","S","AS","POSTA","W","IL"))
+case_c_plot<-generateplot(case_c)
+
+case_a<-Summaryplot(case_ids[["case_a"]],c("PREA","S","AS","POSTA","W","IL","PREC","CS","POSTC","DSC"))
+case_a_plot<-generateplot(case_a)
+
+case_a<-Summaryplot(case_ids[["case_a"]],c("PREC","CS","POSTC","DSC"))
+case_a_plotchest<-generateplot2(case_a)
+#grid.arrange(Fig2A,Fig2C,Fig2B,layout_matrix=rbind(c(1,1),c(2,3)),ncol=2)
+pdf("results/private/test.pdf")
+grid.arrange(case_a_plot,case_a_plotchest,layout_matrix=cbind(c(1,1,1,2)),ncol=1)
+dev.off()
+relativeabundances<-t(otu_table(ps_familyrelative))
+meta<-sample_data(ps_familyrelative)
+taxfamily<-tax_table(ps_familyrelative)[,5]
+taxfamily<-as.vector(taxfamily)
+taxsummaryall<-relativeabundances
+colnames(taxsummaryall)<-taxfamily
+taxsummaryall<-as.matrix(taxsummaryall)
+taxsummaryall<-as.data.frame(taxsummaryall)
+select<-apply(taxsummaryall,2,function(x) sum(x>0.01)>20)
+taxsummaryselect<-taxsummaryall[,select]
+huecollist<-iwanthue(n=54)
+names(huecollist)<-colnames(taxsummaryselect)
+taxsummaryall<-cbind(meta,taxsummaryselect)
+
+case_a<-Summaryplot(case_ids[["case_a"]],c("PREA","S","POSTA","W","IL"))
+case_a <- case_a[!rownames(case_a) %in% exclusions$case_samples, , drop = FALSE]
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+case_acounts<-case_a[,29:ncol(case_a)]
+Colsa<-sort(colSums(case_acounts))
+Colsans<-names(Colsa)
+iw<-iwanthue(n=length(Colsans))
+names(iw)<-Colsans
+melted<-melt(case_a, id.vars=(colnames(case_a)[1:28]))
+b<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+ggsave(plot=b,file="results/private/FigS2.pdf",width=11,height=8.5)
+b
+case_b<-Summaryplot(case_ids[["case_b"]],c("PREA","S","POSTA","W","IL"))
+case_b <- case_b[!rownames(case_b) %in% exclusions$case_samples, , drop = FALSE]
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+case_bcounts<-case_b[,29:ncol(case_b)]
+Colsa<-sort(colSums(case_bcounts))
+Colsans<-names(Colsa)
+iw<-iwanthue(n=length(Colsans))
+names(iw)<-Colsans
+melted<-melt(case_a, id.vars=(colnames(case_b)[1:28]))
+b<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+b
+iw
+Colsans
+case_b<-Summaryplot(case_ids[["case_b"]],c("PREA","S","POSTA","W","IL"))
+case_b <- case_b[!rownames(case_b) %in% exclusions$case_samples, , drop = FALSE]
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+case_bcounts<-case_b[,29:ncol(case_b)]
+Colsa<-sort(colSums(case_bcounts))
+Colsans<-names(Colsa)
+iw<-iwanthue(n=length(Colsans))
+names(iw)<-Colsans
+melted<-melt(case_b, id.vars=(colnames(case_b)[1:28]))
+b<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+ggsave(plot=b,file="results/private/FigS2.pdf",width=11,height=8.5)
+b
+
+case_b<-Summaryplot(case_ids[["case_b"]],c("PREA","S","POSTA","W","IL"))
+case_b <- case_b[!rownames(case_b) %in% exclusions$case_samples, , drop = FALSE]
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+case_bcounts<-case_b[,29:ncol(case_b)]
+Colsa<-sort(colSums(case_bcounts))
+Colsans<-names(Colsa)
+iw<-iwanthue(n=length(Colsans))
+names(iw)<-Colsans
+melted<-melt(case_a, id.vars=(colnames(case_b)[1:28]))
+b<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+b
+iw
+Colsans
+case_b<-Summaryplot(case_ids[["case_b"]],c("PREA","S","POSTA","W","IL"))
+case_b <- case_b[!rownames(case_b) %in% exclusions$case_samples, , drop = FALSE]
+# Participant-specific metadata correction withheld; apply approved corrections privately before analysis.
+case_bcounts<-case_b[,29:ncol(case_b)]
+Colsa<-sort(colSums(case_bcounts))
+Colsans<-names(Colsa)
+iw<-iwanthue(n=length(Colsans))
+names(iw)<-Colsans
+melted<-melt(case_b, id.vars=(colnames(case_b)[1:28]))
+b<-ggplot(melted, aes(x=as.numeric(PostOpDay),y=value,fill=variable))+geom_area()+scale_fill_manual(values=iw)+facet_wrap(~BodySite,ncol=1)+theme_bw()
+ggsave(plot=b,file="results/private/FigS2.pdf",width=11,height=8.5)
+b
+case_a<-Summaryplot(case_ids[["case_a"]],c("PREA","S","POSTA","W","IL"))
+case_a
+
+
+```
+
+
+```{r crs-036}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=111)
+ps_abdomen<-ps_rare%>%subset_samples(BodySite=="abdomen"&(Gender=="M"|Gender=="F")&(SampleLabel=="AS"|SampleLabel=="S"|SampleLabel=="PREA"|SampleLabel=="POSTA"|SampleLabel=="DSA1"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_abdomen)
+tmp<-subset(meta,SampleLabel="PREA")
+patients<-unique(tmp$PatientID)
+patients <- patients[!patients %in% exclusions$abdomen_subjects]
+
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_abdomen%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREA"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-10
+resdataabdomen<-resdata
+a<-ggplot(resdata, aes(x=as.numeric(PostOpDay), y=Value,colour=PatientID))+geom_line(alpha=0.2)+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Value,size=5),stat="spline",inherit.aes = FALSE)
+
+ps_chest<-ps_rare%>%subset_samples(BodySite=="chest"&(Gender=="M"|Gender=="F")&(SampleLabel=="CS"|SampleLabel=="PREC"|SampleLabel=="POSTC"|SampleLabel=="DSC"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_chest)
+tmp<-subset(meta,SampleLabel="PREC")
+patients<-unique(tmp$PatientID)
+# Optional abdomen exclusions not applied in chest analysis.
+patients <- patients[!patients %in% exclusions$chest_subjects]
+reslist<-list("")
+for (i in 1:length(patients)){
+ p<-patients[i]
+  pspat<-ps_chest%>%subset_samples((PatientID==p))%>%prune_taxa(taxa_sums(.) > 0, .)
+  #print(pspat)
+  wunifrac<-phyloseq::distance(pspat,method="wunifrac")
+  m<-as.matrix(wunifrac)
+  print(m)
+  metasub<-sample_data(pspat)
+  metasub<-metasub[order(metasub$PostOpDay),]
+  print(metasub)
+  orderlabel<-metasub$SampleID2
+  m3<-reorder_mat(m,orderlabel)
+  print(m3)
+  dim(m3)
+  res<-cbind(metasub,m3[,1])
+  resfirst<-res[1,]
+  ressecond<-res[2,]
+  resthird<-res[3,]
+  reslast<-res[-1,]
+  print(reslast)
+  if (resfirst$SampleLabel=="PREC"&dim(res)[1]>3){
+  reslist[[i]]<-res
+    }
+}
+reslist<-reslist[lapply(reslist, length)>0]
+resdata<-do.call(rbind.data.frame, reslist)
+dim(resdata)
+colnames(resdata)[29]<-"Value"
+sort(resdata$PostOpDay)
+resdata<-subset(resdata,((as.numeric(PostOpDay)<=4)|as.numeric(PostOpDay)==45))
+resdata$PostOpDay[resdata$PostOpDay==45]<-10
+reschest<-resdata
+chestab<-rbind(resdataabdomen,reschest)
+Fig3C<-ggplot(chestab, aes(x=as.numeric(PostOpDay),y=Value,colour=BodySite,Group=PatientID))+geom_line(alpha=0.2)+theme_classic()+scale_x_continuous(breaks=c(-2:5))+xlab("Post Surgery Day")+ylab("Weighted Unifrac Distance from Pre-clinic Visit Sample")+ggtitle("C")+geom_spline(mapping=aes(x=as.numeric(PostOpDay),y=Value,size=5,group=BodySite),stat="spline",inherit.aes = FALSE)
+
+```
+
+
+```{r crs-037}
+j<-0
+ps_LCF_SCF<-ps_rare%>%subset_samples((Gender=="M"|Gender=="F")&(SampleLabel=="LCS"|SampleLabel=="SCF2"))%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_LCF_SCF)
+meta$SampleLabel
+patients<-meta$PatientID
+patients<-unique(patients)
+patientlist<-list("")
+
+for (i in 1:length(patients)){
+  patientselect<-patients[i]
+  tmp<-ps_LCF_SCF%>%subset_samples(PatientID==patientselect)
+  #print(patients[i])
+  meta2<-sample_data(tmp)
+  cats<-meta2$SampleLabel
+  cats<-unique(cats)
+  #print(cats)
+  #print(cats)
+  if(("SCF2"%in%cats)&("LCS"%in%cats)){
+  patientlist[[patientselect]]<-tmp
+  }
+}
+k<-as.list("")
+wu<-as.list("")
+for (i in 2:length(patientlist)){
+  j=j+1
+  phy<-patientlist[[i]]
+  wunifrac<-phyloseq::distance(phy, method="wunifrac")
+  w<-as.matrix(wunifrac)
+  tmp<-(w[2,1])
+  wu[[i]]<-tmp
+}
+
+interdists<-unlist(wu)
+interdists<-interdists[-1]
+interdists<-as.numeric(interdists)
+interdists<-as.data.frame(interdists)
+interdists$Group<-"Self"
+#Alldists
+
+wunifrac<-phyloseq::distance(ps_LCF_SCF, method="unifrac")
+meta<-sample_data(ps_LCF_SCF)
+wunifrac<-as.matrix(wunifrac)
+All<-cbind(meta, wunifrac)
+All<-All[order(All$SampleLabel),]
+orderlabels<-All$SampleID2
+mat2<-reorder_mat(wunifrac, orderlabels)
+
+matdists<-mat2[1:58,59:nrow(mat2)]
+matvec<-as.vector(matdists)
+matvec<-unique(matvec)
+matvec<-as.data.frame(matvec)
+matvec$Group<-"All"
+colnames(interdists)[1]<-"Dists"
+colnames(matvec)[1]<-"Dists"
+Combine<-rbind(interdists,matvec)
+a<-ggplot(Combine, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)
+w1<-wilcox.exact(Dists~Group, data=Combine)
+matavgs<-matdists
+means<-rowMeans(matavgs)
+means<-as.data.frame(means)
+means$Group<-"All"
+colnames(means)[1]<-"Dists"
+Combinemeans<-rbind(interdists,means)
+w3<-wilcox.exact(Dists~Group, data=Combinemeans)
+Combinemeans$Group<-factor(Combinemeans$Group, levels=c("All","Self"),labels=c("Interpatient\nDistances","Intrapatient\nDistances"))
+Fig4B<-ggplot(Combinemeans, aes(x=Group, y=Dists))+geom_jitter(width=0.1)+geom_violin(alpha=0.5)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+theme_classic()+xlab("Comparison")+ylab("Weighted Unifrac Distances")+ylim(0,1)+ggtitle("B")
+#ggsave(plot=ameans, file="results/private/Fig10.pdf", width=11, height=8.5)
+
+w2<-wilcox.exact(Dists~Group, data=Combinemeans)
+
+```
+
+```{r crs-038}
+library(pairwiseAdonis)
+ps_LCF_SCF<-ps_rare%>%subset_samples(SampleLabel=="SCF1"|SampleLabel=="SCF2"|SampleLabel=="LCS")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_LCF_SCF)
+wunifrac<-phyloseq::distance(ps_LCF_SCF, method="wunifrac")
+ord <- ordinate(ps_LCF_SCF, "PCoA", "jaccard")
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+unique(bdiv$Description)
+cols<-iwanthue(n=5)
+cols2<-cols[-3]
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+pairwise.adonis2(wunifrac~SampleLabel,data=meta)
+ad<-adonis2(wunifrac~SampleLabel,data=meta)
+#print(c)
+print(ad)
+mod<-betadisper(wunifrac, meta$BodySite, type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+
+
+bdiv$Description<-factor(bdiv$Description, levels=c("Chest_PreOpClinicVisit","Chest_DayofSurgery","ChestAfterSugery","Chest_PostOpClinicVisit"))
+Fig2B<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=SampleLabel,label=PatientID))+geom_point()+theme_classic()+stat_ellipse()+ylab("PCoA2(21.74%)")+xlab("PCoA1(24.72%)")+ggtitle("B")+geom_text_repel()
+
+
+```
+
+```{r crs-039}
+ps_rare<-rarefy_even_depth(ps_filtered2,rng=333)
+ps_LCF_SCF<-ps_rare%>%subset_samples(SampleLabel=="SCF1"|SampleLabel=="SCF2")%>%prune_taxa(taxa_sums(.) > 0, .)
+meta<-sample_data(ps_LCF_SCF)
+wunifrac<-phyloseq::distance(ps_LCF_SCF, method="bray")
+ord <- ordinate(ps_LCF_SCF, "PCoA", "jaccard")
+coordPCA<-ord$vectors
+coordPCA<-coordPCA[,1:3]
+bdiv<-cbind(meta,coordPCA)
+unique(bdiv$Description)
+cols<-iwanthue(n=5)
+cols2<-cols[-3]
+meta<-as.matrix(meta)
+meta<-as.data.frame(meta)
+#pairwise.adonis2(wunifrac~SampleLabel,data=meta)
+ad<-adonis2(wunifrac~SampleLabel,data=meta)
+#print(c)
+print(ad)
+mod<-betadisper(wunifrac, meta$BodySite, type="centroid")
+an<-anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+s<-plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+ordplot<-plot(mod.HSD)
+
+
+bdiv$Description<-factor(bdiv$Description, levels=c("Chest_PreOpClinicVisit","Chest_DayofSurgery","ChestAfterSugery","Chest_PostOpClinicVisit"))
+Fig2B<-ggplot(bdiv, aes(x=Axis.1, y=Axis.2, colour=SampleLabel,label=PatientID))+geom_point()+theme_classic()+stat_ellipse()+ylab("PCoA2(21.74%)")+xlab("PCoA1(24.72%)")+ggtitle("B")+geom_text_repel()
+```
+
+
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
+
