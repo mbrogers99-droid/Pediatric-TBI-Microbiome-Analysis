@@ -1,0 +1,4420 @@
+---
+title: "ADAPT: Pediatric TBI microbiome analysis"
+output:
+  html_document:
+    code_folding: show
+---
+
+Source-only archival notebook. Participant-level inputs and outputs are excluded.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(eval = FALSE, echo = TRUE)
+```
+
+###Put it all together
+
+```{r adapt-001}
+# LOAD IN LIBRARIES AND TABLES
+dir.create("results/private", recursive = TRUE, showWarnings = FALSE)
+excluded_oral_samples <- readLines("data/private/excluded_oral_samples.txt")
+excluded_urine_samples <- readLines("data/private/excluded_urine_samples.txt")
+library("tidyverse")
+library("openxlsx")
+Global<-read.xlsx("data/private/Updatedtables2.xlsx",sheet=2)
+Temporalcov<-read.xlsx("data/private/Updatedtables2.xlsx",sheet=3)
+library("doParallel")
+library("DT")
+library("exactRankTests")
+library("foreach")
+library("coin")
+library("Rcpp")
+library("ggformula")
+library("ggplot2")
+library("PMA")
+library("dplyr")
+library("ade4")
+library("genefilter")
+library("ggrepel")
+library("phyloseq")
+library("vegan")
+library("shiny")
+library("knitr")
+library("reshape2")
+library("hues")
+source("scripts/miseqR.R")
+source("scripts/ancom_updated_code.r")
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+All<-left_join(Global,Temporalcov,by="Subject.(STUDYID)")
+colnames(All)[1]<-"STUDYID"
+MBDAY<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=6)
+Index<-paste(MBDAY$STUDYID,MBDAY$DAYNUM,sep="_")
+MBDAY<-cbind(Index,MBDAY)
+ENUM<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=10)
+Index<-paste(All$STUDYID,All$Sampling_date_days_since_ICP_monitor_placed,sep="_")
+All<-cbind(Index,All)
+tmpsampdata<-sample_data(ps)
+Metastates<-left_join(MBDAY,All,by="Index")
+```
+
+```{r adapt-002}
+# CREATE SUBSET PS_SUB OF ORAL, SKIN AND RECTAL
+ps_sub<-ps %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal")
+ps_sub<-ps_sub %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+s<-sample_data(ps_sub)
+s$Site<-factor(s$Site, levels=c("Rectal","Oral","Skin","Fecal"), labels=c("Rectal","Oral","Skin","Rectal"))
+sample_data(ps_sub)<-s
+ps_sub2<-sample_data(ps_sub)
+s<-subset(ps_sub2, Type=="PAT")
+length(unique(s$Patient))
+```
+
+```{r adapt-003}
+# CREATE LIBRARIES OF RECTAL, ORAL AND SKIN COMPOSITION (relative abundance and counts)
+familysites<-list()
+familyphylo<-list()
+familysitesrelative<-list()
+familysitesrelativeAll<-list()
+j=0
+i="Rectal"
+set<-ps_sub%>% subset_samples(Site==i) %>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+size<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+tmpotu<-as.data.frame((t(otu_table(size))))
+dim(tmpotu)
+tmptax<-tax_table(size)[,5]
+colnames(tmpotu)<-tmptax
+allcolscale<-iwanthue(186)
+names(allcolscale)<-tmptax
+length(allcolscale)
+allcolscale[187]<-"Grey"
+names(allcolscale)[187]<-"Remain"
+
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+  print (i)
+j=j+1
+named<-i
+set<-ps_sub%>% subset_samples(Site==i) %>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites[[i]]<-tmp
+familyphylo[[i]]<-b
+familysitesrelative[[i]]<-d
+familysitesrelativeAll[[i]]<-d
+}
+```  
+
+
+#FIGURE 1A
+```{r adapt-004}
+# RAREFY SAMPLES AT FAMILY LEVEL COUNTS AND CALCULATE OBSERVED OTUS AND SHANNON ENTROPY
+AlphalistEven<-list()
+AlphalistRich<-list()
+All<-list()
+for (p in Sites){
+min_lib <- min(sample_sums(familyphylo[[p]]))
+ #Initialize matrices to store richness and evenness estimates
+nsamp = nsamples(familyphylo[[p]])
+trials = 100
+richness <- matrix(nrow = nsamp, ncol = trials)
+row.names(richness) <- sample_names(familyphylo[[p]])
+evenness <- matrix(nrow = nsamp, ncol = trials)
+row.names(evenness) <- sample_names(familyphylo[[p]])
+# It is always important to set a seed when you subsample so your result is replicable 
+Sites=c("Oral","Rectal","Skin")
+set.seed(3)
+
+for (i in 1:100) {
+  # Subsample
+  r <- rarefy_even_depth(familyphylo[[p]], sample.size = min_lib, verbose = FALSE, replace = TRUE)
+  
+  # Calculate richness
+  rich <- as.numeric(as.matrix(estimate_richness(r, measures = "Observed")))
+  richness[ ,i] <- rich
+  
+  # Calculate evenness
+  even <- as.numeric(as.matrix(estimate_richness(r, measures = "Shannon")))
+  evenness[ ,i] <- even
+}
+# Create a new dataframe to hold the means and standard deviations of richness estimates
+SampleID <- row.names(richness)
+mean <- apply(richness, 1, mean)
+sd <- apply(richness, 1, sd)
+measure <- rep("Richness", nsamp)
+rich_stats <- data.frame(SampleID, mean, sd, measure)
+# Create a new dataframe to hold the means and standard deviations of evenness estimates
+SampleID <- row.names(evenness)
+mean <- apply(evenness, 1, mean)
+sd <- apply(evenness, 1, sd)
+measure <- rep("Shannon", nsamp)
+even_stats <- data.frame(SampleID, mean, sd, measure)
+alpha <- rbind(rich_stats, even_stats)
+s <- data.frame(sample_data(familyphylo[[p]]))
+#alphadiv <- merge(alpha, s, by = "SampleID")
+alphadiv <- cbind(alpha, s)
+alphadivRich<-subset(alphadiv, measure=="Richness")
+#TBIRich<-subset(alphadivRich, Group=="TBI")
+#PATRich<-subset(alphadivRich, Group=="Healthy")
+#t.test(TBIRich$mean,PATRich$mean)
+alphadivEven<-subset(alphadiv, measure=="Shannon")
+#TBIEven<-subset(alphadivEven, Group=="TBI")
+#PATEven<-subset(alphadivEven, Group=="Healthy")
+#t.test(TBIEven$mean,PATEven$mean)
+alphadiv<-as.data.frame(alphadiv)
+#a<-ggplot(alphadiv, aes(x=Day, y=mean,colour=Group))+geom_point()+facet_wrap(~measure, scales="free")+ggtitle("Rectal Alpha")+stat_smooth(method="loess")
+AlphalistEven[[p]]<-alphadivEven
+AlphalistRich[[p]]<-alphadivRich
+}
+AlphalistEvenAll<-rbind(AlphalistEven[["Rectal"]],AlphalistEven[["Oral"]],AlphalistEven[["Skin"]])
+AlphalistEvenAll<-as.data.frame(AlphalistEvenAll)
+AlphalistRichAll<-rbind(AlphalistRich[["Rectal"]],AlphalistRich[["Oral"]],AlphalistRich[["Skin"]])
+AlphalistRichAll<-as.data.frame(AlphalistRichAll)
+a<-ggplot(AlphalistEvenAll, aes(x=Type,y=mean))+geom_boxplot(fill="grey")+facet_wrap(~Site)+theme_bw()
+b<-ggplot(AlphalistRichAll, aes(x=Type,y=mean))+geom_boxplot(fill="grey")+facet_wrap(~Site)+theme_bw()
+library("gridExtra")
+pdf("results/private/Fig1A.pdf")
+grid.arrange(a,b,ncol=2)
+dev.off()
+```
+
+#Alpha Diversity Divided by Time frame
+
+```{r adapt-005}
+ps_sub_PAT<-subset_samples(ps_sub,Type=="PAT")
+Richness<-estimate_richness(ps_sub_PAT)
+metadata<-meta(ps_sub_PAT)
+All<-cbind(metadata,Richness)
+All$Day<-as.numeric(All$Day)
+Allmin<-subset(All,Day<=5)
+Allmin$Timeframe<-"Min"
+Allmed<-subset(All,Day>=6&Day<=10)
+Allmed$Timeframe<-"Med"
+Allmax<-subset(All,Day>10)
+Allmax$Timeframe<-"Max"
+Allfull<-rbind(Allmin,Allmed,Allmax)
+Allfull$Timeframe<-factor(Allfull$Timeframe, levels=c("Min","Med","Max"), labels=c("Days 1-5","Days 6-10","Days >10"))
+a<-ggplot(Allfull,aes(x=Timeframe,y=Shannon))+geom_jitter(width=0.2)+facet_grid(~Site)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+ggtitle("A")+ylab("Shannon")+theme(axis.title.x = element_blank())
+b<-ggplot(Allfull,aes(x=Timeframe,y=Observed))+geom_jitter(width=0.2)+facet_grid(~Site)+stat_summary(fun.data = "mean_cl_boot", colour = "red", size = 0.8)+ggtitle("B")+ylab("Observed OTUs")+theme(axis.title.x = element_blank())
+pdf("results/private/NewAlphaintervals.pdf",width=8.5,height=11,useDingbats = FALSE)
+grid.arrange(a,b)
+dev.off()
+
+Oralsamples<-subset(Allfull,Site=="Oral")
+Rectalsamples<-subset(Allfull,Site=="Rectal")
+Skinsamples<-subset(Allfull,Site=="Skin")
+
+pairwise.wilcox.test(Oralsamples$Observed,Oralsamples$Timeframe,p.adjust.method = "hochberg")
+pairwise.wilcox.test(Rectalsamples$Observed,Rectalsamples$Timeframe,p.adjust.method = "hochberg")
+pairwise.wilcox.test(Skinsamples$Observed,Skinsamples$Timeframe,p.adjust.method = "hochberg")
+
+pairwise.wilcox.test(Oralsamples$Shannon,Oralsamples$Timeframe,p.adjust.method = "hochberg")
+pairwise.wilcox.test(Rectalsamples$Shannon,Rectalsamples$Timeframe,p.adjust.method = "hochberg")
+pairwise.wilcox.test(Skinsamples$Shannon,Skinsamples$Timeframe,p.adjust.method = "hochberg")
+
+```
+
+
+```{r adapt-006}
+set.seed(3)
+Allpca<-list()
+sites<-c("Rectal","Skin","Oral")
+PCAS<-list()
+PCAplot<-list()
+for (i in sites){
+ps_OSRF<-ps_sub%>% subset_samples(Site==i)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=1000, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+meta(ps_OSRF)
+print(meta(ps_OSRF))
+}
+
+```
+
+
+```{r adapt-007}
+# CALCULATE WILCOXON STATS FOR ALPHA DIVERSITY BETWEEN CONTROL AND TBI GROUP
+for (i in Sites){
+  print (i)
+  print(wilcox.exact(AlphalistEven[[i]]$mean~AlphalistEven[[i]]$Type))
+}
+for (i in Sites){
+  print (i)
+  print(wilcox.exact(AlphalistRich[[i]]$mean~AlphalistRich[[i]]$Type))
+}
+```
+
+
+```{r adapt-008}
+# RAREFY ALL SAMPLES
+set.seed(3)
+ps_scale <-
+  rarefy_even_depth (ps_sub)
+```
+
+
+```{r adapt-009}
+# FACTOR BY TBI / CONTROL
+sample_data(ps_scale)$Type <- factor(
+  sample_data(ps_scale)$Type, 
+  levels = c("CON", "PAT")
+)
+```
+
+```{r adapt-010}
+# JACCARD ORDINATION
+ps_pcoa <- ordinate(
+  physeq = ps_scale, 
+  method = "PCoA", 
+  distance = "jaccard"
+)
+```
+
+
+#All Sites PCA jaccard
+#Modified with labels
+```{r adapt-011}
+# JACCARD ORDINATION PLOT
+firstdays <- readLines("data/private/first_samples.txt")
+#cscale<-c("black","red","white","white","red","green")
+cscale<-c(c("#000000", "#CD3333", "#FFFFFF", "#0000CD", "#006400"))
+meta<-meta(ps_scale)
+firstdays<-as.data.frame(firstdays)
+colnames(firstdays)<-"SampleID"
+firstdays$Original<-"Initial"
+meta2<-left_join(meta,firstdays,by="SampleID")
+rn<-sample_names(ps_scale)
+rownames(meta2)<-rn
+sample_data(ps_scale)<-meta2
+a<-plot_ordination(
+  physeq = ps_scale,
+  ordination = ps_pcoa,
+  color = "Site",
+  title = "PCoA of All Patient Samples (Jaccard Distances)"
+) + 
+  scale_color_manual(values = cscale
+  ) +
+  geom_point(aes(color = Site), alpha = 0.7, size = 4) +
+  geom_point(aes(colour = Type), size = 1)+theme_classic()+geom_label_repel(aes(label=Original),size=2,max.overlaps=100)
+```
+
+#Figure 3A
+```{r adapt-012}
+# JACCARD INDIVIDUAL ORDINATION PLOT BY SPECTRAL COLOURED PLOT
+set.seed(3)
+Allpca<-list()
+sites<-c("Rectal","Skin","Oral")
+PCAS<-list()
+PCAplot<-list()
+for (i in sites){
+ps_OSRF<-ps_sub%>% subset_samples(Site==i)%>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=1000, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <-
+  rarefy_even_depth(ps_OSRF)
+ps_pcoa <- ordinate(
+  physeq = ps_rare, 
+  method = "PCoA", 
+  distance = "jaccard"
+)
+meta<-sample_data(ps_rare)
+PCs<-as.data.frame(ps_pcoa$vectors)
+All<-cbind(meta,PCs)
+PCAplot[[i]]<-ggplot(All, aes(x=Axis.1, y=Axis.2, colour=as.numeric(Day), shape=Type))+geom_point(size=4)+scale_colour_distiller(palette="Spectral")+scale_shape_manual(values=c(1,16))+theme_classic()+ggtitle(paste0("Jaccard PcoA ",i," Swabs PcoA by Days"))
+
+#PCAplot<-ggplot(All, aes(x=Axis.1, y=Axis.2, colour=Day, shape=Type))+geom_point()+scale_colour_distiller(palette="spectral")
+}
+#pdf ("results/private/Fig3A.pdf",width=11, height=8.5)
+grid.arrange(PCAplot[["Rectal"]],PCAplot[["Oral"]],PCAplot[["Skin"]],ncol=2)
+#dev.off()
+```
+
+```{r adapt-013}
+# Bin dates ordination comparisons with PERMANOVA
+sites<-c("Rectal","Skin","Oral")
+for (i in sites){
+  
+ps_OSRF<-ps_sub%>% subset_samples(Site==i)%>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=1000, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <-
+  rarefy_even_depth(ps_OSRF,rngseed=222)
+#ps_rare<-ps_rare%>%subset_samples(Type=="PAT")
+meta<-as.data.frame(sample_data(ps_rare))
+distancetmp<-phyloseq::distance(ps_rare, method="wunifrac")
+#distancetmp<-as.matrix(distancetmp)
+#distancetmp<-cbind(meta, distancetmp)
+meta$Day<-as.numeric(meta$Day)
+metacon<-subset(meta, Type=="CON")
+metacon$Interval<-"CON"
+meta1<-subset(meta, (Day<=6)&(Type!="CON"))
+meta1$Interval<-"1"
+meta2<-subset(meta,(Day>=7)&(Day<=30))
+meta2$Interval<-"2"
+meta<-rbind(metacon,meta1,meta2)
+print(i)
+print(adonis2(distancetmp~Interval, data=meta, method="wunifrac"))
+mod<-betadisper(distancetmp, meta$Interval, type="centroid")
+anova(mod)
+pmod <- permutest(mod, permutations = 999, pairwise = TRUE)
+print(pmod)
+plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod,conf.level=0.95)
+print(mod.HSD)
+plot(mod.HSD)
+}
+```
+
+
+```{r adapt-014}
+# Bin dates ordination comparisons2 with PERMANOVA
+sites<-c("Rectal","Skin","Oral")
+for (i in sites){
+  
+ps_OSRF<-ps_sub%>% subset_samples(Site==i)%>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=1000, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <-
+  rarefy_even_depth(ps_OSRF)
+#ps_rare<-ps_rare%>%subset_samples(Type=="PAT")
+meta<-as.data.frame(sample_data(ps_rare))
+distancetmp<-phyloseq::distance(ps_rare, method="jaccard")
+#distancetmp<-as.matrix(distancetmp)
+#distancetmp<-cbind(meta, distancetmp)
+meta$Day<-as.numeric(meta$Day)
+metacon<-subset(meta, Type=="CON")
+metacon$Interval<-"CON"
+meta1<-subset(meta, (Day<=3)&(Type!="CON"))
+meta1$Interval<-"1"
+meta2<-subset(meta,(Day>=4)&(Day<=30))
+meta2$Interval<-"2"
+meta<-rbind(metacon,meta1,meta2)
+print(i)
+print(adonis(distancetmp~Interval, data=meta))
+mod<-betadisper(distancetmp, meta$Interval, type="centroid")
+anova(mod)
+plot(mod)
+boxplot(mod)
+mod.HSD <- TukeyHSD(mod)
+print(mod.HSD)
+plot(mod.HSD)
+}
+```
+
+#Multiplot of dates
+```{r adapt-015}
+# Ellipse plots of change over time
+Allpca<-list()
+sites<-c("Rectal","Skin","Oral")
+PCAS<-list()
+PCAplot<-list()
+PCAlist<-list()
+ps_OSRF<-ps_sub%>%subset_samples%>%subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=1000, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <-
+  rarefy_even_depth(ps_OSRF)
+ps_pcoa <- ordinate(
+  physeq = ps_rare, 
+  method = "PCoA", 
+  distance = "wunifrac"
+)
+PCs<-as.data.frame(ps_pcoa$vectors)
+meta<-as.data.frame(sample_data(ps_rare))
+All<-cbind(meta,PCs)
+for (dates in c(1,7,14,21,28)){
+Alldate<-subset(All, (Day<=dates|Type=="CON"))
+Alldate$Interval<-dates
+PCAlist[[dates]]<-Alldate
+}
+
+All$Type<-factor(All$Type, levels=c("CON","PAT"),labels=c("Healthy","TBI"))
+All<-rbind(PCAlist[[1]],PCAlist[[7]],PCAlist[[14]],PCAlist[[21]],PCAlist[[28]])
+#pdf("results/private/SkinPCAtime.pdf",width=8.5,height=3.5)
+a<-ggplot(All, aes(x=Axis.1,y=Axis.2, shape=Type,Group=Type))+geom_point()+scale_shape_manual(values=c(1,16))+facet_grid(~Interval)+stat_ellipse(aes(linetype=Type))+ggtitle("Oral Swabs")+scale_linetype_manual(values=c(2,1))+theme_classic()
+ggsave(plot=a,height=3.5,width=8.5,dpi=1000, filename="results/private/OralPCAtime.pdf", useDingbats=FALSE)
+#a
+#dev.off()
+```
+
+```{r adapt-016}
+# ANCOM ENRICHED TAXA FROM ALL SAMPLES TBI VS CONTROLS
+huecollist<-list()
+alist<-list()
+for (i in Sites){
+OTUs<-familysites[[i]]
+Phy<-familyphylo[[i]]
+plotancom<-list()
+a<-as.data.frame(OTUs)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+Meta<-as.data.frame(sample_data(Phy))
+Metasimple<-as.data.frame(Meta[,c(1,7,21,52,63)])
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Metasimple, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+OTU<-OTU[,-c(1:2)]
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+colnames(OTU)[1]<-"Sample.ID"
+#META<-META[,-1]
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        adj.formula=NULL,
+                                        repeat.var="Day",
+                                        longitudinal=T,
+                                        random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+alist[[i]]<-longitudinal_comparison_test
+longitudinal_comparison_test$W.taxa
+Ltaxa<-longitudinal_comparison_test$W.taxa
+Ltaxa<-subset(Ltaxa,detected_0.6=="TRUE")
+}
+
+##Generate ANCOM plot
+for (i in Sites){
+  print(i)
+select<-alist[[i]]$W.taxa
+select<-subset(select, detected_0.7=="TRUE")
+select<-as.vector(select$otu.names)
+select<-gsub("\\.\\.",".",select)
+spli<-strsplit(select,"\\.")
+sl<-as.vector("")
+for (l in 1:length(select)){
+  sl[l]<-spli[[l]][2]
+}
+taxafreqs<-familysitesrelative[[i]]
+c<-colnames(taxafreqs)
+tspli<-strsplit(c,"\\ ")
+tsl<-as.vector("")
+for (l in 1:length(c)){
+  tsl[l]<-tspli[[l]][1]
+}
+tsl<-gsub("\\[","",tsl)
+tsl<-gsub("\\]","",tsl)
+colnames(taxafreqs)<-tsl
+tx<-taxafreqs[,sl]
+tx<-as.data.frame(tx)
+#tx$Type<-factor(tx$Type, levels=c("CON","PAT"),labels=c("Healthy Individuals","Samples from TBI patients"))
+huecol<-iwanthue(length(tx))
+huecol<-c(huecol,"grey")
+huecol<-as.vector(huecol)
+huecollist[[i]]<-huecol
+left<-1-(rowSums(tx))
+metafam<-sample_data(familyphylo[[i]])
+tx<-cbind(metafam,tx,left)
+melted<-melt(tx,id.vars=colnames(tx)[1:68])
+plotancom[[i]]<-ggplot(melted, aes(x=SampleID,y=value,fill=variable,group=variable))+geom_bar(stat="identity")+facet_grid(~Type,scale="free")+theme(axis.text.x = element_text(angle=90,size=6))
+}
+RectalplotAncom<-plotancom[["Rectal"]]+scale_fill_manual(values=allcolscale)
+OralplotAncom<-plotancom[["Oral"]]+scale_fill_manual(values=allcolscale)
+SkinplotAncom<-plotancom[["Skin"]]+scale_fill_manual(values=allcolscale)
+
+```
+
+
+#Figure 2C
+#First samples only!!
+
+```{r adapt-017}
+# COMPARE FIRST SAMPLES ONLY
+firstdays <- readLines("data/private/first_samples.txt")
+ps_initialonly<-ps_sub%>%subset_samples((SampleID%in%firstdays|Type=="CON"))
+ps_initialonly<-prune_samples(sample_sums(ps_initialonly)>=1000, ps_initialonly)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-018}
+statsinitial<-sample_data(ps_initialonly)
+statsinitial<-subset(statsinitial, Type!="CON")
+```
+
+
+```{r adapt-019}
+# COMPARE INITIAL DATES ONLY
+familysites<-list()
+familyphylo<-list()
+familysitesrelative<-list()
+j=0
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+  print (i)
+j=j+1
+named<-i
+set<-ps_initialonly%>% subset_samples(Site==i) %>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites[[i]]<-tmp
+familyphylo[[i]]<-b
+familysitesrelative[[i]]<-d
+}
+```  
+
+```{r adapt-020}
+# COMPARE ALPHA DIVERSITY OF INITIAL DATES
+AlphalistEven<-list()
+AlphalistRich<-list()
+All<-list()
+for (p in Sites){
+min_lib <- min(sample_sums(familyphylo[[p]]))
+ #Initialize matrices to store richness and evenness estimates
+nsamp = nsamples(familyphylo[[p]])
+trials = 100
+richness <- matrix(nrow = nsamp, ncol = trials)
+row.names(richness) <- sample_names(familyphylo[[p]])
+evenness <- matrix(nrow = nsamp, ncol = trials)
+row.names(evenness) <- sample_names(familyphylo[[p]])
+# It is always important to set a seed when you subsample so your result is replicable 
+Sites=c("Oral","Rectal","Skin")
+set.seed(3)
+
+for (i in 1:100) {
+  # Subsample
+  r <- rarefy_even_depth(familyphylo[[p]], sample.size = min_lib, verbose = FALSE, replace = TRUE)
+  
+  # Calculate richness
+  rich <- as.numeric(as.matrix(estimate_richness(r, measures = "Observed")))
+  richness[ ,i] <- rich
+  
+  # Calculate evenness
+  even <- as.numeric(as.matrix(estimate_richness(r, measures = "Shannon")))
+  evenness[ ,i] <- even
+}
+# Create a new dataframe to hold the means and standard deviations of richness estimates
+SampleID <- row.names(richness)
+mean <- apply(richness, 1, mean)
+sd <- apply(richness, 1, sd)
+measure <- rep("Richness", nsamp)
+rich_stats <- data.frame(SampleID, mean, sd, measure)
+# Create a new dataframe to hold the means and standard deviations of evenness estimates
+SampleID <- row.names(evenness)
+mean <- apply(evenness, 1, mean)
+sd <- apply(evenness, 1, sd)
+measure <- rep("Shannon", nsamp)
+even_stats <- data.frame(SampleID, mean, sd, measure)
+alpha <- rbind(rich_stats, even_stats)
+s <- data.frame(sample_data(familyphylo[[p]]))
+#alphadiv <- merge(alpha, s, by = "SampleID")
+alphadiv <- cbind(alpha, s)
+alphadivRich<-subset(alphadiv, measure=="Richness")
+#TBIRich<-subset(alphadivRich, Group=="TBI")
+#PATRich<-subset(alphadivRich, Group=="Healthy")
+#t.test(TBIRich$mean,PATRich$mean)
+alphadivEven<-subset(alphadiv, measure=="Shannon")
+#TBIEven<-subset(alphadivEven, Group=="TBI")
+#PATEven<-subset(alphadivEven, Group=="Healthy")
+#t.test(TBIEven$mean,PATEven$mean)
+alphadiv<-as.data.frame(alphadiv)
+#a<-ggplot(alphadiv, aes(x=Day, y=mean,colour=Group))+geom_point()+facet_wrap(~measure, scales="free")+ggtitle("Rectal Alpha")+stat_smooth(method="loess")
+AlphalistEven[[p]]<-alphadivEven
+AlphalistRich[[p]]<-alphadivRich
+}
+AlphalistEvenAll<-rbind(AlphalistEven[["Rectal"]],AlphalistEven[["Oral"]],AlphalistEven[["Skin"]])
+AlphalistEvenAll<-as.data.frame(AlphalistEvenAll)
+AlphalistRichAll<-rbind(AlphalistRich[["Rectal"]],AlphalistRich[["Oral"]],AlphalistRich[["Skin"]])
+AlphalistRichAll<-as.data.frame(AlphalistRichAll)
+a<-ggplot(AlphalistEvenAll, aes(x=Type,y=mean))+geom_boxplot(fill="grey")+facet_wrap(~Site)+theme_bw()
+b<-ggplot(AlphalistRichAll, aes(x=Type,y=mean))+geom_boxplot(fill="grey")+facet_wrap(~Site)+theme_bw()
+#pdf("results/private/Alphainitial.pdf")
+#grid.arrange(a,b,ncol=2)
+#dev.off()
+```
+
+```{r adapt-021}
+# RAREFY INITIAL SAMPLES
+ps_scale <-
+  rarefy_even_depth (ps_initialonly)
+```
+
+```{r adapt-022}
+# FACTOR INITIAL SAMPLES BY GROUP
+sample_data(ps_scale)$Type <- factor(
+  sample_data(ps_scale)$Type, 
+  levels = c("CON", "PAT")
+)
+```
+
+```{r adapt-023}
+# ORDINATE INITIAL SAMPLES
+ps_pcoa <- ordinate(
+  physeq = ps_scale, 
+  method = "PCoA", 
+  distance = "jaccard"
+)
+```
+
+#Figure 2B
+
+```{r adapt-024}
+# GROUP SUBSETS INTO LIST
+Phyinitial<-list()
+for (i in Sites){
+  Phyinitial[[i]]<-ps_initialonly%>%subset_samples(Site==i)%>%prune_taxa(taxa_sums(.) > 0, .)
+}
+```
+
+```{r adapt-025}
+# PLOT INITIAL SAMPLES COMPARED TO CONTROL PCOA
+plotlist<-list()
+ps_scalelist<-list()
+for (i in Sites){
+ps_scale <-
+  rarefy_even_depth (Phyinitial[[i]])
+sample_data(ps_scale)$Type <- factor(sample_data(ps_scale)$Type,levels = c("CON", "PAT"))
+ps_pcoa <- ordinate(
+  physeq = ps_scale,
+  method = "PCoA", 
+  distance = "wunifrac"
+)
+#cscale<-c("black","red","white","white","red","green")
+cscale<-c("black","red")
+plotlist[[i]]<-plot_ordination(
+  physeq = ps_scale,
+  ordination = ps_pcoa
+)+geom_point(aes(colour = Type), size = 3)+theme_classic()+scale_colour_manual(values=c("black","red"))+ggtitle(paste0("PcoA Initial ",i," Samples Only"))
+ps_scalelist[[i]]<-ps_scale
+}
+#pdf("results/private/Fig2C.pdf")
+grid.arrange(plotlist[["Rectal"]],plotlist[["Oral"]],plotlist[["Skin"]],ncol=2)
+#dev.off()
+
+```
+
+```{r adapt-026}
+# PERMANOVA TESTS FOR INITIAL SAMPLES
+for (i in Sites){
+  print(i)
+  d<-as.matrix(phyloseq::distance(ps_scalelist[[i]], method="wunifrac"))
+  sample_df<-as.matrix(sample_data(ps_scalelist[[i]]))
+  sample_df<-as.data.frame(sample_df)
+  print(adonis(d ~ Group, data = sample_df))
+}
+```
+
+#Initial Samples ANCOM
+```{r adapt-027}
+# INITIAL SAMPLES ANCOM RECTAL AND ORAL
+huecollist<-list()
+alist<-list()
+Sites2<-c("Rectal","Oral")
+for (i in Sites2){
+OTUs<-familysites[[i]]
+Phy<-familyphylo[[i]]
+plotancom<-list()
+a<-as.data.frame(OTUs)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+Meta<-as.data.frame(sample_data(Phy))
+Metasimple<-as.data.frame(Meta[,-c(4,5,7:19,21:50,52:62,64:ncol(Meta))])
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Metasimple, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+OTU<-OTU[,-c(1:2)]
+META<-read.csv("results/private/tmp2.txt",header=T)
+colnames(META)[1]<-"Sample.ID"
+colnames(OTU)[1]<-"Sample.ID"
+longitudinal_comparison_test=ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        adj.formula=NULL,
+                                        repeat.var="Day",
+                                        longitudinal=T,
+                                        random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+alist[[i]]<-longitudinal_comparison_test
+longitudinal_comparison_test$W.taxa
+Ltaxa<-longitudinal_comparison_test$W.taxa
+Ltaxa<-subset(Ltaxa,detected_0.6=="TRUE")
+}
+
+##Generate ANCOM plot
+for (i in Sites2){
+  print(i)
+select<-alist[[i]]$W.taxa
+select<-subset(select, detected_0.7=="TRUE")
+select<-as.vector(select$otu.names)
+select<-gsub("\\.\\.",".",select)
+spli<-strsplit(select,"\\.")
+sl<-as.vector("")
+for (l in 1:length(select)){
+  sl[l]<-spli[[l]][2]
+}
+taxafreqs<-familysitesrelative[[i]]
+c<-colnames(taxafreqs)
+tspli<-strsplit(c,"\\ ")
+tsl<-as.vector("")
+for (l in 1:length(c)){
+  tsl[l]<-tspli[[l]][1]
+}
+tsl<-gsub("\\[","",tsl)
+tsl<-gsub("\\]","",tsl)
+colnames(taxafreqs)<-tsl
+tx<-taxafreqs[,sl]
+tx<-as.data.frame(tx)
+#tx$Type<-factor(tx$Type, levels=c("CON","PAT"),labels=c("Healthy Individuals","Samples from TBI patients"))
+huecol<-iwanthue(length(tx))
+huecol<-c(huecol,"grey")
+huecol<-as.vector(huecol)
+huecollist[[i]]<-huecol
+left<-1-(rowSums(tx))
+metafam<-sample_data(familyphylo[[i]])
+tx<-cbind(metafam,tx,left)
+melted<-melt(tx,id.vars=colnames(tx)[1:68])
+plotancom[[i]]<-ggplot(melted, aes(x=SampleID,y=value,fill=variable,group=variable))+geom_bar(stat="identity")+facet_grid(~Type,scale="free")+theme(axis.text.x = element_text(angle=90,size=6))
+}
+RectalplotAncom<-plotancom[["Rectal"]]+scale_fill_manual(values=huecollist[["Rectal"]])
+OralplotAncom<-plotancom[["Oral"]]+scale_fill_manual(values=huecollist[["Oral"]])
+```
+
+```{r adapt-028}
+# FIND SHAREDS SORF SAMPLES
+ps_sub<-ps %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal")
+ps_sub<-ps_sub %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=200, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+s<-sample_data(ps_sub)
+PATpatients<-ps_sub %>% subset_samples(Type=="PAT")
+PAT<-sample_data(PATpatients)
+PAT<-as.data.frame(PAT)
+PATids<-PAT$Patient
+Conpatients<-ps_sub %>% subset_samples(Type=="CON")
+CON<-sample_data(Conpatients)
+CON<-as.data.frame(CON)
+CONids<-CON$Patient
+
+CONidslist<-list("")
+for (i in CONids){
+  subsetted<-subset(CON,Patient==i)
+  subsetted<-as.matrix(subsetted)
+  subsetted<-as.data.frame(subsetted)
+  R<-subset(subsetted, Site=="Rectal")
+  O<-subset(subsetted, Site=="Oral")
+  S<-subset(subsetted, Site=="Skin")
+  CONidslist[[i]]<-list(rcount=dim(R)[1],ocount=dim(O)[1],scount=dim(S)[1])
+}
+
+CONall<-as.vector("")
+j=0
+for (i in CONids){
+  if(CONidslist[[i]]$rcount>0&CONidslist[[i]]$ocount>0&CONidslist[[i]]$scount>0){
+    j<-j+1
+    CONall[j]<-i
+  }
+}
+CONall<-unique(CONall)
+CONall<-CONall[-c(1:2)]
+
+PATidslist<-list("")
+for (i in PATids){
+  subsetted<-subset(PAT,Patient==i)
+  subsetted<-as.matrix(subsetted)
+  subsetted<-as.data.frame(subsetted)
+  R<-subset(subsetted, Site=="Rectal")
+  O<-subset(subsetted, Site=="Oral")
+  S<-subset(subsetted, Site=="Skin")
+  PATidslist[[i]]<-list(rcount=dim(R)[1],ocount=dim(O)[1],scount=dim(S)[1])
+}
+
+PATall<-as.vector("")
+j=0
+for (i in PATids){
+  if(PATidslist[[i]]$rcount>0&PATidslist[[i]]$ocount>0&PATidslist[[i]]$scount>0){
+    j=j+1
+    PATall[j]<-i
+  }
+}
+PATall<-unique(PATall)
+PATall<-PATall[-c(1:2)]
+```
+
+#Shared Taxa
+
+```{r adapt-029}
+# PREPARE DATAFRAMES TO LOOK AT SHARED TAXA
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+ps_PAT<-ps %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal") %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-030}
+# SELECT ONLY PATIENTS WITH ORAL, SKIN AND RECTAL/FECAL SITES
+Patientlist<-list()
+ps_allfamilies<-ps %>% subset_samples(Type != "ENV") %>%subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+m<-sample_data(ps_allfamilies)
+m<-as.matrix(m)
+m<-as.data.frame(m)
+#write.table(m, "results/private/m.txt")
+
+ps_allfamiliesrelative <- ps_allfamilies %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at family level
+  transform_sample_counts(function(x) {x/sum(x)})
+a<-as.data.frame(t(otu_table(ps_allfamiliesrelative)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(ps_allfamiliesrelative)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+for (i in PATall){
+  print (i)
+  PS_tmp<-ps_allfamiliesrelative%>%subset_samples(Patient==i)
+  print(sample_data(PS_tmp)$Site)
+  PS_PAToral<-PS_tmp%>%subset_samples(Site=="Oral")
+  oralo<-as.data.frame(t(otu_table(PS_PAToral)))
+  colnames(oralo)<-TaxOTU
+  oralm<-as.data.frame(sample_data(PS_PAToral))
+  oraldata<-cbind(oralm,oralo)
+  PS_PATskin<-PS_tmp%>%subset_samples(Site=="Skin")
+  skino<-as.data.frame(t(otu_table(PS_PATskin)))
+  colnames(skino)<-TaxOTU
+  skinm<-as.data.frame(sample_data(PS_PATskin))
+  skindata<-cbind(skinm,skino)
+  PS_PATrectal<-PS_tmp%>%subset_samples((Site=="Rectal")|(Site=="Fecal"))
+  rectalo<-as.data.frame(t(otu_table(PS_PATrectal)))
+  colnames(rectalo)<-TaxOTU
+  rectalm<-as.data.frame(sample_data(PS_PATrectal))
+  rectaldata<-cbind(rectalm,rectalo)
+  tmp <- list(Oral=oraldata, Skin=skindata, Rectal=rectaldata)
+  Patientlist[[i]]<-tmp
+}
+```
+
+```{r adapt-031}
+# Group shared taxa by patient frequency
+sharedtaxa<-list()
+for (i in PATall){
+OPs<-Patientlist[[i]]$Oral
+OPs<-OPs[,-c(1:68)]
+RPs<-Patientlist[[i]]$Rectal
+RPs<-RPs[,-c(1:68)]
+SPs<-Patientlist[[i]]$Skin
+SPs<-SPs[,-c(1:68)]
+OPsigs<-apply(OPs,2,function(x) any(x>0.15))
+OPsigs<-as.data.frame(OPsigs)
+OPsigs<-subset(OPsigs, OPsigs=="TRUE")
+OPtaxa<-rownames(OPsigs)
+RPsigs<-apply(RPs,2,function(x) any(x>0.15))
+RPsigs<-as.data.frame(RPsigs)
+RPsigs<-subset(RPsigs, RPsigs=="TRUE")
+RPtaxa<-rownames(RPsigs)
+SPsigs<-apply(RPs,2,function(x) any(x>0.15))
+SPsigs<-as.data.frame(SPsigs)
+SPsigs<-subset(SPsigs, SPsigs=="TRUE")
+SPtaxa<-rownames(SPsigs)
+un<-Reduce(intersect, list(OPtaxa,RPtaxa,SPtaxa))
+sharedtaxa[[i]]<-un
+}
+```
+
+```{r adapt-032}
+# Find Control patients wit Oral Skin or fecal sites
+ps_CON<-ps %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal") %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%subset_samples(Type=="CON")%>%prune_taxa(taxa_sums(.) > 0, .)
+conpatients<-sample_data(ps_CON)$Patient
+conpatients<-unique(conpatients)
+```
+
+```{r adapt-033}
+# Find controls that share all taxa
+Conlist<-list()
+conpatients<-CONall
+a<-as.data.frame(t(otu_table(ps_allfamiliesrelative)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(ps_allfamiliesrelative)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+for (i in conpatients){
+  print (i)
+  PS_tmp<-ps_allfamiliesrelative%>%subset_samples(Patient==i)
+  print(sample_data(PS_tmp)$Site)
+  PS_Conoral<-PS_tmp%>%subset_samples(Site=="Oral")
+  oralo<-as.data.frame(t(otu_table(PS_Conoral)))
+  colnames(oralo)<-TaxOTU
+  oralm<-as.data.frame(sample_data(PS_Conoral))
+  oraldatac<-cbind(oralm,oralo)
+  PS_Conskin<-PS_tmp%>%subset_samples(Site=="Skin")
+  skino<-as.data.frame(t(otu_table(PS_Conskin)))
+  colnames(skino)<-TaxOTU
+  skinm<-as.data.frame(sample_data(PS_Conskin))
+  skindatac<-cbind(skinm,skino)
+  PS_Conrectal<-PS_tmp%>%subset_samples(Site=="Rectal"|Site=="Fecal")
+  rectalo<-as.data.frame(t(otu_table(PS_Conrectal)))
+  colnames(rectalo)<-TaxOTU
+  rectalm<-as.data.frame(sample_data(PS_Conrectal))
+  rectaldatac<-cbind(rectalm,rectalo)
+  tmp <- list(Oral=oraldatac, Skin=skindatac, Rectal=rectaldatac)
+  Conlist[[i]]<-tmp
+}
+```
+
+```{r adapt-034}
+# Look at frequency of controls by taxa of patients which share all three sites
+sharedtaxacon<-list()
+for (i in conpatients){
+  print (i)
+OPs<-Conlist[[i]]$Oral
+OPs<-OPs[,-c(1:68)]
+RPs<-Conlist[[i]]$Rectal
+RPs<-RPs[,-c(1:68)]
+SPs<-Conlist[[i]]$Skin
+SPs<-SPs[,-c(1:68)]
+OPsigs<-apply(OPs,2,function(x) any(x>0.15))
+OPsigs<-as.data.frame(OPsigs)
+OPsigs<-subset(OPsigs, OPsigs=="TRUE")
+OPtaxa<-rownames(OPsigs)
+RPsigs<-apply(RPs,2,function(x) any(x>0.15))
+RPsigs<-as.data.frame(RPsigs)
+RPsigs<-subset(RPsigs, RPsigs=="TRUE")
+RPtaxa<-rownames(RPsigs)
+SPsigs<-apply(RPs,2,function(x) any(x>0.15))
+SPsigs<-as.data.frame(SPsigs)
+SPsigs<-subset(SPsigs, SPsigs=="TRUE")
+SPtaxa<-rownames(SPsigs)
+un<-Reduce(intersect, list(OPtaxa,RPtaxa,SPtaxa))
+sharedtaxacon[[i]]<-un
+}
+```
+
+```{r adapt-035}
+# Plot all patient frequencies
+j=0
+thing<-""
+allCON<-""
+allPAT<-""
+z<-("")
+y<-("")
+b<-""
+for (i in CONall){
+  print(i)
+  print(sharedtaxacon[[i]])
+  C<-unlist(sharedtaxacon)
+  C<-as.data.frame(C)
+  C$Type<-"Control"
+  C$Count<-1/length(sharedtaxacon)
+  colnames(C)[1]<-"Family"
+}
+for (i in PATall){
+  print(i)
+  print(sharedtaxa[[i]])
+  P<-unlist(sharedtaxa)
+  P<-as.data.frame(P)
+  P$Type<-"Patient"
+  P$Count<-1/length(sharedtaxa)
+  colnames(P)[1]<-"Family"
+}
+Allshared<-rbind(C,P)
+huelength<-length(unique(Allshared$Family))
+cscale<-iwanthue(huelength)
+cscale<-as.vector(cscale)
+a<-ggplot(Allshared, aes(x=Family, y=Count, fill=Family))+geom_bar(stat="identity")+facet_grid(~Type)+scale_fill_manual(values=cscale)+theme(axis.text.x=element_blank())
+```
+
+```{r adapt-036}
+# Figure 2 Top panel, Patient Frequencies by relative abundance
+k=0
+old<-""
+plotlist<-list()
+Allpatients <- readLines("data/private/shared_taxa_subjects.txt")
+for (j in c(0.05,0.10,0.15)){
+cutoff=j
+k=k+1
+print(cutoff)
+cscale<-iwanthue(27)
+cscale<-as.vector(cscale)
+sharedtaxacon<-list()
+cutoffs<-toString(cutoff)
+for (i in conpatients){
+  print (i)
+OPs<-Conlist[[i]]$Oral
+OPs<-OPs[,-c(1:68)]
+RPs<-Conlist[[i]]$Rectal
+RPs<-RPs[,-c(1:68)]
+SPs<-Conlist[[i]]$Skin
+SPs<-SPs[,-c(1:68)]
+OPsigs<-apply(OPs,2,function(x) any(x>cutoff))
+OPsigs<-as.data.frame(OPsigs)
+OPsigs<-subset(OPsigs, OPsigs=="TRUE")
+OPtaxa<-rownames(OPsigs)
+RPsigs<-apply(RPs,2,function(x) any(x>cutoff))
+RPsigs<-as.data.frame(RPsigs)
+RPsigs<-subset(RPsigs, RPsigs=="TRUE")
+RPtaxa<-rownames(RPsigs)
+SPsigs<-apply(RPs,2,function(x) any(x>cutoff))
+SPsigs<-as.data.frame(SPsigs)
+SPsigs<-subset(SPsigs, SPsigs=="TRUE")
+SPtaxa<-rownames(SPsigs)
+un<-Reduce(intersect, list(OPtaxa,RPtaxa,SPtaxa))
+sharedtaxacon[[i]]<-un
+}
+sharedtaxa<-list()
+for (i in PATall){
+OPs<-Patientlist[[i]]$Oral
+OPs<-OPs[,-c(1:68)]
+RPs<-Patientlist[[i]]$Rectal
+RPs<-RPs[,-c(1:68)]
+SPs<-Patientlist[[i]]$Skin
+SPs<-SPs[,-c(1:68)]
+OPsigs<-apply(OPs,2,function(x) any(x>cutoff))
+OPsigs<-as.data.frame(OPsigs)
+OPsigs<-subset(OPsigs, OPsigs=="TRUE")
+OPtaxa<-rownames(OPsigs)
+RPsigs<-apply(RPs,2,function(x) any(x>cutoff))
+RPsigs<-as.data.frame(RPsigs)
+RPsigs<-subset(RPsigs, RPsigs=="TRUE")
+RPtaxa<-rownames(RPsigs)
+SPsigs<-apply(RPs,2,function(x) any(x>cutoff))
+SPsigs<-as.data.frame(SPsigs)
+SPsigs<-subset(SPsigs, SPsigs=="TRUE")
+SPtaxa<-rownames(SPsigs)
+un<-Reduce(intersect, list(OPtaxa,RPtaxa,SPtaxa))
+sharedtaxa[[i]]<-un
+}
+j=0
+thing<-""
+allCON<-""
+allPAT<-""
+z<-("")
+y<-("")
+b<-""
+for (i in conpatients){
+  print(i)
+  print(sharedtaxacon[[i]])
+  C<-unlist(sharedtaxacon)
+  C<-as.data.frame(C)
+  C$Type<-"Control"
+  C$Count<-1/length(sharedtaxacon)
+  C$Cutoff<-cutoffs
+  colnames(C)[1]<-"Family"
+}
+for (i in PATall){
+  print(i)
+  print(sharedtaxa[[i]])
+  P<-unlist(sharedtaxa)
+  P<-as.data.frame(P)
+  P$Type<-"Patient"
+  P$Count<-1/length(sharedtaxa)
+  P$Cutoff<-cutoffs
+  colnames(P)[1]<-"Family"
+}
+Allshared<-rbind(C,P)
+huelength<-length(unique(Allshared$Family))
+cscale<-iwanthue(27)
+cscale<-as.vector(cscale)
+Allshared<-rbind(old,Allshared)
+old<-Allshared
+Allshared<-Allshared[-1,]
+ggplot(Allshared, aes(x=Family, y=Count,fill=Family))+geom_bar(stat="identity")+facet_grid(as.factor(Cutoff)~Type)+scale_fill_manual(values=cscale)+theme(axis.text.x=element_blank())+ylim(0,1)+theme_classic()+theme(axis.text.x=element_blank())
+a<-ggplot(Allshared, aes(x=Family, y=as.numeric(Count),fill=Family))+geom_bar(stat="identity")+facet_grid(Type~as.factor(Cutoff))+scale_fill_manual(values=cscale)+theme(axis.text.x=element_blank())+ylim(0,1)+theme_dark()+ylab("Patient Proportion")+theme(axis.text.x=element_blank())
+#plotlist[[k]]<-a5
+
+ggsave("results/private/SharedTaxa.pdf", a,width=8.5, height=11 )
+pdf("results/private/SharedTaxa.pdf", width=11, height=8.5)
+a
+dev.off()
+}
+```
+
+#Dominance
+```{r adapt-037}
+# Prep samples to look at Dominance
+ps_sub<-ps %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-ps_sub %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal") %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=200, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+s<-sample_data(ps_sub)
+s$Site<-factor(s$Site, levels=c("Rectal","Oral","Skin","Fecal"), labels=c("Rectal","Oral","Skin","Rectal"))
+sample_data(ps_sub)<-s
+ps_sub2<-ps_sub
+```
+
+```{r adapt-038}
+# Prep samples to look at Dominance2
+familysites<-list()
+familyphylo<-list()
+familysitesrelative<-list()
+familysitesrelativeAll<-list()
+j=0
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+  print (i)
+j=j+1
+named<-i
+set<-ps_sub%>% subset_samples(Site==i) %>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites[[i]]<-tmp
+familyphylo[[i]]<-b
+familysitesrelative[[i]]<-d
+familysitesrelativeAll[[i]]<-d
+}
+```  
+
+```{r adapt-039}
+# DETERMINE DOMINANCE FOR SAMPLES less than 5 DAYS SAMPLES 6-10 DAYS AND SAMPLES greater than 10
+fchoicePAT5<-list()
+fchoicePAT10<-list()
+fchoicePAT20<-list()
+fchoiceCON<-list()
+for (j in Sites){
+freqsall<-familysitesrelative[[j]]
+Meta<-sample_data(familyphylo[[j]])
+freqsall<-cbind(Meta,freqsall)
+freqs<-subset(freqsall, ((Type=="PAT")&(as.numeric(Day)<=5)))
+l<-nrow(freqs)
+print(l)
+freqs<-freqs[,-c(1:69)]
+fchoice<-apply(freqs, 2, function(x) sum(x>0.5))/l
+fchoicePAT5[[j]]<-as.data.frame(fchoice[fchoice>0])
+fchoicePAT5[[j]]$Site<-j
+fchoicePAT5[[j]]$Day<-5
+fchoicePAT5[[j]]$Taxa<-rownames(fchoicePAT5[[j]])
+freqs<-subset(freqsall, Type=="CON")
+l<-nrow(freqs)
+print(l)
+freqs<-freqs[,-c(1:69)]
+fchoice<-apply(freqs, 2, function(x) sum(x>0.5))/l
+fchoiceCON[[j]]<-as.data.frame(fchoice[fchoice>0])
+fchoiceCON[[j]]$Site<-j
+fchoiceCON[[j]]$Day<-1
+fchoiceCON[[j]]$Taxa<-rownames(fchoiceCON[[j]])
+}
+
+for (j in Sites){
+freqsall<-familysitesrelative[[j]]
+Meta<-sample_data(familyphylo[[j]])
+freqsall<-cbind(Meta,freqsall)
+freqs<-subset(freqsall, (Type=="PAT"&(as.numeric(Day)>5&as.numeric(Day)<=10)))
+l<-nrow(freqs)
+print(l)
+freqs<-freqs[,-c(1:69)]
+fchoice<-apply(freqs, 2, function(x) sum(x>0.5))/l
+fchoicePAT10[[j]]<-as.data.frame(fchoice[fchoice>0])
+fchoicePAT10[[j]]$Site<-j
+fchoicePAT10[[j]]$Day<-10
+fchoicePAT10[[j]]$Taxa<-rownames(fchoicePAT10[[j]])
+}
+
+for (j in Sites){
+freqsall<-familysitesrelative[[j]]
+Meta<-sample_data(familyphylo[[j]])
+freqsall<-cbind(Meta,freqsall)
+freqs<-subset(freqsall, ((Type=="PAT")&(as.numeric(Day)>10)))
+l<-nrow(freqs)
+print(l)
+freqs<-freqs[,-c(1:69)]
+fchoice<-apply(freqs, 2, function(x) sum(x>0.5))/l
+fchoicePAT20[[j]]<-as.data.frame(fchoice[fchoice>0])
+fchoicePAT20[[j]]$Site<-j
+fchoicePAT20[[j]]$Day<-20
+fchoicePAT20[[j]]$Taxa<-rownames(fchoicePAT20[[j]])
+}
+```
+#Figure 2 Lower panel
+
+```{r adapt-040}
+# Plot dominance
+DominancePAT<-rbind(fchoiceCON[["Rectal"]],fchoiceCON[["Oral"]],fchoiceCON[["Skin"]],fchoicePAT5[["Rectal"]],fchoicePAT10[["Rectal"]],fchoicePAT20[["Rectal"]],fchoicePAT5[["Oral"]],fchoicePAT10[["Oral"]],fchoicePAT20[["Oral"]],fchoicePAT5[["Skin"]],fchoicePAT10[["Skin"]],fchoicePAT20[["Skin"]])
+colnames(DominancePAT)[1]<-"Freq"
+DominanceCON<-rbind(fchoiceCON[["Rectal"]],fchoiceCON[["Oral"]],fchoiceCON[["Skin"]])
+colnames(DominanceCON)[1]<-"Freq"
+DominancePAT$Day<-factor(DominancePAT$Day, levels=c(1,5,10,20), labels=c("CON","Day < 5","Day < 10","Day < 20"))
+mycols<-iwanthue(length(unique(DominancePAT$Taxa)))
+mycols<-as.vector(mycols)
+DominancePATplot<-ggplot(DominancePAT, aes(x=as.factor(Day), y=Freq, fill=Taxa))+geom_bar(stat="identity")+facet_grid(~Site)+theme_classic()+theme(axis.text.x = element_text(angle=90))+scale_fill_manual(values=mycols)
+ggsave("results/private/Dominance.pdf",plot=DominancePATplot, device="pdf",dpi=300,width=11, height=8.5 )
+```
+
+###ANCOM Date Intervals 
+
+```{r adapt-041}
+# SELECT SAMPLES BY SORF
+ps_sub<-ps %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-ps_sub %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal") %>% subset_samples(as.numeric(AGE)>2)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+s<-sample_data(ps_sub)
+s$Site<-factor(s$Site, levels=c("Rectal","Oral","Skin","Fecal"), labels=c("Rectal","Oral","Skin","Rectal"))
+sample_data(ps_sub)<-s
+ps_sub2<-ps_sub
+```
+
+```{r adapt-042}
+# CONVERT TO FAMILY LEVEL TAXONOMY AND RELATIVE ABUNDANCE
+familysites<-list()
+familyphylo<-list()
+familysitesrelative<-list()
+familysitesrelativeAll<-list()
+j=0
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+  print (i)
+j=j+1
+named<-i
+set<-ps_sub%>% subset_samples(Site==i) %>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites[[i]]<-tmp
+familyphylo[[i]]<-b
+familysitesrelative[[i]]<-d
+familysitesrelativeAll[[i]]<-d
+}
+``` 
+
+#Figure 3 Lower panel
+
+```{r adapt-043}
+# COMPARE COMPOSITION OF TBI V CONTROL OVER BINNED DATES
+alist<-list()
+atable<-list()
+parentyes<-list()
+parentno<-list()
+Days<-list()
+Interval1<-list()
+Interval2<-list()
+Interval3<-list()
+Daygraph<-list()
+Int1OTUslist<-list()
+Int2OTUslist<-list()
+Int3OTUslist<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+
+Sites=c("Rectal","Oral")
+
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.05*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+DayInterval1<-subset(Metastates,DAYNUM%in%c(1:6))
+DayInterval2<-subset(Metastates,DAYNUM%in%c(7:14))
+DayInterval3<-subset(Metastates,DAYNUM%in%c(15:28))
+TaxaInterval1<-NotControls%>%subset_samples(SampleID%in%DayInterval1$Index)
+TaxaInterval2<-NotControls%>%subset_samples(SampleID%in%DayInterval2$Index)
+TaxaInterval3<-NotControls%>%subset_samples(SampleID%in%DayInterval3$Index)
+TaxaInterval1names<-tax_table(TaxaInterval1)[,5]
+TaxaInterval2names<-tax_table(TaxaInterval2)[,5]
+TaxaInterval3names<-tax_table(TaxaInterval3)[,5]
+TaxaInterval1namesOTUS<-(t(otu_table(TaxaInterval1)))
+TaxaInterval2namesOTUS<-(t(otu_table(TaxaInterval2)))
+TaxaInterval3namesOTUS<-(t(otu_table(TaxaInterval3)))
+TaxaInterval1namesOTUS<-as.data.frame(TaxaInterval1namesOTUS)
+TaxaInterval2namesOTUS<-as.data.frame(TaxaInterval2namesOTUS)
+TaxaInterval3namesOTUS<-as.data.frame(TaxaInterval3namesOTUS)
+colnames(TaxaInterval1namesOTUS)<-TaxaInterval1names
+colnames(TaxaInterval2namesOTUS)<-TaxaInterval2names
+colnames(TaxaInterval3namesOTUS)<-TaxaInterval3names
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaInterval1names
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaInterval1<-as.data.frame(sample_data(TaxaInterval1))
+MetaTaxaInterval2<-as.data.frame(sample_data(TaxaInterval2))
+MetaTaxaInterval3<-as.data.frame(sample_data(TaxaInterval3))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaInterval1<-rbind(MetaTaxaInterval1,MetaControlTaxa)
+MetaTaxaInterval2<-rbind(MetaTaxaInterval2,MetaControlTaxa)
+MetaTaxaInterval3<-rbind(MetaTaxaInterval3,MetaControlTaxa)
+TaxaInterval1namesOTUS<-rbind(TaxaInterval1namesOTUS,ControlsOTUS)
+TaxaInterval2namesOTUS<-rbind(TaxaInterval2namesOTUS,ControlsOTUS)
+TaxaInterval3namesOTUS<-rbind(TaxaInterval3namesOTUS,ControlsOTUS)
+
+#Ancom Interval 1
+Meta<-MetaTaxaInterval1
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+OTUs<-as.data.frame(TaxaInterval1namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int1OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval1[[i]]<-longitudinal_comparison_test
+
+#Day 2 Interval
+Meta<-MetaTaxaInterval2
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-as.data.frame(TaxaInterval2namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int2OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval2[[i]]<-longitudinal_comparison_test
+
+#Day 3 Interval
+Meta<-MetaTaxaInterval3
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-as.data.frame(TaxaInterval3namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int3OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval3[[i]]<-longitudinal_comparison_test
+
+int1<-subset(Interval1[[i]]$W.taxa, detected_0.6=="TRUE")
+int2<-subset(Interval2[[i]]$W.taxa, detected_0.6=="TRUE")
+int3<-subset(Interval3[[i]]$W.taxa, detected_0.6=="TRUE")
+
+int1<-as.vector(int1$otu.names)
+int2<-as.vector(int2$otu.names)
+int3<-as.vector(int3$otu.names)
+
+int1<-gsub('X\\.','',int1)
+int1<-gsub('\\.','',int1)
+int2<-gsub('X\\.','',int2)
+int2<-gsub('\\.','',int2)
+
+int3<-gsub('X\\.','',int3)
+int3<-gsub('\\.','',int3)
+
+correct1<-colnames(Int1OTUs)
+correct2<-colnames(Int2OTUs)
+correct3<-colnames(Int3OTUs)
+
+correct1<-gsub('\\[','',correct1)
+correct1<-gsub('\\]','',correct1)
+correct2<-gsub('\\[','',correct2)
+correct2<-gsub('\\]','',correct2)
+correct3<-gsub('\\[','',correct3)
+correct3<-gsub('\\]','',correct3)
+
+colnames(Int1OTUs)<-correct1
+colnames(Int2OTUs)<-correct2
+colnames(Int3OTUs)<-correct3
+
+Int1OTUs<-cbind(Int1OTUs[,1:3],"Interval1",Int1OTUs[,int1])
+Int1OTUslist[[i]]<-Int1OTUs
+Int2OTUs<-cbind(Int2OTUs[,1:3],"Interval2",Int2OTUs[,int2])
+Int2OTUslist[[i]]<-Int2OTUs
+Int3OTUs<-cbind(Int3OTUs[,1:3],"Interval3",Int3OTUs[,int3])
+Int3OTUslist[[i]]<-Int3OTUs
+colnames(Int1OTUs)[4]<-"Interval"
+colnames(Int2OTUs)[4]<-"Interval"
+colnames(Int3OTUs)[4]<-"Interval"
+
+meltday1<-melt(Int1OTUs,id.vars=colnames(Int1OTUs)[1:4])
+meltday2<-melt(Int2OTUs,id.vars=colnames(Int2OTUs)[1:4])
+meltday3<-melt(Int3OTUs,id.vars=colnames(Int3OTUs)[1:4])
+
+Allparent<-rbind(meltday1,meltday2,meltday3)
+
+proportioncalc<-function(x,y){
+    con<-subset(x, Type=="CON")
+    pat<-subset(x, Type=="PAT")
+    con<-con[,-c(1:4)]
+    pat<-pat[,-c(1:4)]
+    con<-colMeans(con)
+    pat<-colMeans(pat)
+    #print(con)
+    #print(pat)
+    diffy<-(pat/con)
+    diffy<-as.data.frame(diffy)
+    colnames(diffy)[1]<-"Frequency"
+    print(diffy)
+    diffy$Interval<-y
+    Taxa<-rownames(diffy)
+    diffy<-cbind(Taxa, diffy)
+    return(diffy)
+}
+
+#Daygraph[[i]]<-ggplot(Allparent,aes(x=variable, y=value,colour=Type,group=Type))+facet_grid(~Interval, scales="free")+scale_color_manual(values=c("black","red"))+theme_light()+geom_point(position=position_dodge(width=0.2),size=0.1,alpha=0.5)+theme(axis.text.x = element_text(angle=90,hjust=1))+stat_summary(aes(x=variable,y=value,colour=Type),fun.data = "mean_cl_boot", size =0.5,position=position_dodge(width=0.2))+ylim(0,1.0)
+}
+Rectalfreq1<-proportioncalc(Int1OTUslist[["Rectal"]],1)
+Rectalfreq2<-proportioncalc(Int2OTUslist[["Rectal"]],2)
+Rectalfreq3<-proportioncalc(Int3OTUslist[["Rectal"]],3)
+RectalAll<-rbind(Rectalfreq1,Rectalfreq2,Rectalfreq3)
+RectalAll<-as.data.frame(RectalAll)
+Direction<-as.vector("")
+for (i in 1:nrow(RectalAll)){
+  tmp<-RectalAll[i,]
+  if (tmp$Frequency<1){
+    Direction[i]<-"CON"
+    tmp$Frequency<-1/tmp$Frequency
+  } else {
+    Direction[i]<-"PAT"
+  }
+  RectalAll[i,]<-tmp
+  
+}
+RectalAll$Frequency[RectalAll$Frequency >100]<-100
+Final<-cbind(RectalAll,Direction)
+```
+
+```{r adapt-044}
+# FIG 3 RECTAL ANCOM DIFFERENCES
+Rectaltableplot<-ggplot(Final, aes(x=as.factor(Taxa), y=as.factor(Interval),size=Frequency,colour=Direction))+geom_point()+coord_flip()+theme_bw()
+ggsave(plot=Rectaltableplot,height=3.5,width=8.5,dpi=1000, filename="results/private/Rectalintervalstime.pdf", useDingbats=FALSE)
+```
+
+```{r adapt-045}
+# ORAL ANCOM DIFFERENCES
+Oralfreq1<-proportioncalc(Int1OTUslist[["Oral"]],1)
+Oralfreq2<-proportioncalc(Int2OTUslist[["Oral"]],2)
+Oralfreq3<-proportioncalc(Int3OTUslist[["Oral"]],3)
+OralAll<-rbind(Oralfreq1,Oralfreq2,Oralfreq3)
+OralAll<-as.data.frame(OralAll)
+Direction<-as.vector("")
+for (i in 1:nrow(OralAll)){
+  tmp<-OralAll[i,]
+  if (tmp$Frequency<1){
+    Direction[i]<-"CON"
+    tmp$Frequency<-1/tmp$Frequency
+  } else {
+    Direction[i]<-"PAT"
+  }
+  OralAll[i,]<-tmp
+  
+}
+OralAll$Frequency[OralAll$Frequency >100]<-100
+Final<-cbind(OralAll,Direction)
+```
+
+```{r adapt-046}
+# FIG3 ORAL ANCOM DIFFERENCES
+Oraltableplot<-ggplot(Final, aes(x=as.factor(Taxa), y=as.factor(Interval),size=Frequency,colour=Direction))+geom_point()+coord_flip()+theme_bw()
+ggsave(plot=Oraltableplot,height=3.5,width=8.5,dpi=1000, filename="results/private/Oralintervalstime.pdf", useDingbats=FALSE)
+```
+
+```{r adapt-047}
+library("gplots")
+I1<-Interval1[["Oral"]]$W.taxa
+I2<-Interval2[["Oral"]]$W.taxa
+I3<-Interval3[["Oral"]]$W.taxa
+I1<-subset(I1, detected_0.7=="TRUE")
+I2<-subset(I2, detected_0.7=="TRUE")
+I3<-subset(I3, detected_0.7=="TRUE")
+I1<-I1$otu.names
+I2<-I2$otu.names
+I3<-I3$otu.names
+
+#pdf("results/private/OralVennInterval.pdf",height=8.5,width=11)
+L1<-venn(list(I1,I2,I3))
+#dev.off()
+```
+
+#Figure S3
+```{r adapt-048}
+# SELECT ORAL, TRACHEAL SAMPLES
+ps_OTUC<-ps %>% subset_samples(Site=="Oral"|Site=="Tracheal_aspirate") %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+#ps_sub<-ps %>% subset_samples(Site=="Oral"|Site=="Skin"|Site=="Rectal"|Site=="Fecal") %>% subset_samples(AGE>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OTUC<-prune_samples(sample_sums(ps_OTUC)>=1000, ps_OTUC)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-049}
+# RAREFY SAMPLES
+ps_rare <-
+  rarefy_even_depth (ps_OTUC)
+```
+
+```{r adapt-050}
+# ORDINATE SAMPLES
+ps_pcoa <- ordinate(
+  physeq = ps_rare, 
+  method = "PCoA", 
+  distance = "jaccard"
+)
+PCs<-as.data.frame(ps_pcoa$vectors)
+meta<-as.data.frame(sample_data(ps_rare))
+All<-cbind(meta,PCs)
+```
+
+```{r adapt-051}
+# PLOT PCOA OF SAMPLES
+times<-list()
+for (t in 1:27){
+  p<-subset(All, ((Day<=t)|(Type=="CON")))
+  #plot<-ggplot(p, aes(x=Axis.1, y=Axis.2, colour=Site, shape=Type))+geom_point(size=4)+scale_shape_manual(values=c(1,16))
+  times[[t]]<-ggplot(p, aes(x=Axis.1, y=Axis.2, colour=Site, shape=Type))+geom_point(size=2)+scale_shape_manual(values=c(1,16))+stat_ellipse(aes(linetype=Type))+ggtitle(paste0("Tracheal and Oral Samples Day ",t))+theme_classic()+ggtitle(paste0("Jaccard PcoA Day ",t))+theme(title = element_text(size=20))
+}
+
+All$Group<-paste0(All$Site,"_",All$Type)
+a<-ggplot(All, aes(x=Axis.1, y=Axis.2, shape=Group, colour=as.numeric(Day)))+geom_point(size=4)+scale_color_distiller(palette="Spectral")+scale_shape_manual(values=c(1,16,15))+theme_bw()
+```
+
+##Make abundance plots
+```{r adapt-052}
+# TAXON SUMMARY OF ORAL/TRACHEAL SAMPLES
+ps_OTUCPAT<-ps_OTUC%>% subset_samples(Type=="PAT") %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-053}
+# TAXON SUMMARY OF ORAL/TRACHEAL SAMPLES2
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+set<-ps_OTUCPAT%>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites<-tmp
+familyphylo<-b
+familysitesrelative<-d
+```
+
+```{r adapt-054}
+# TAXON SUMMARY OF ORAL/TRACHEAL SAMPLES3
+familysitesrelative<-d
+meta<-sample_data(familyphylo)
+familysitesrelative<-familysitesrelative[,-1]
+filtered<-apply(familysitesrelative, 2, function(x) (sum(x>0.01)/nrow(familysitesrelative))>0.05)
+familysitesrelative<-familysitesrelative[,filtered]
+collabels<-colnames(familysitesrelative)
+collabels<-strsplit(collabels, " OTU")
+newlab<-as.vector("")
+for (j in 1:29){
+  newlab[j]<-collabels[[j]][1]
+}
+colnames(familysitesrelative)<-newlab
+Left<-1-rowSums(familysitesrelative)
+All<-cbind(meta,familysitesrelative,Left)
+melted<-melt(All, id.vars=colnames(All)[1:67])
+l<-length(unique(melted$variable))
+cs<-iwanthue(l)
+cs<-as.vector(cs)
+a<-ggplot(melted, aes(x=SampleID, y=as.numeric(value), fill=variable))+geom_bar(stat="identity")+facet_wrap(~Site,scales="free")+scale_fill_manual(values=cs)+theme(axis.text.x = element_text(angle=90,hjust=1, size=4))
+ggsave("results/private/OralTrachtaxa.pdf",plot=a, device="pdf",dpi=300,width=11, height=8.5 )
+```
+
+#FIGURE S4
+```{r adapt-055}
+# TAXON SUMMARY OF CSF/ URINE SAMPLES
+psUCSF<-ps %>% subset_samples(((Site=="Cerebrospinal_Fluid")&Batch==2)|Site=="Urine")%>%subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .)
+psUCSF<-prune_samples(sample_sums(psUCSF)>=200, psUCSF)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-056}
+# TAXON SUMMARY OF CSF/ URINE SAMPLES2
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+set<-psUCSF%>% subset_samples(as.numeric(AGE)>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites<-tmp
+familyphylo<-b
+familysitesrelative<-d
+```
+
+```{r adapt-057}
+# TAXON SUMMARY OF CSF/ URINE SAMPLES PLOT
+familysitesrelative<-d
+#familysitesrelative<-na.omit(familysitesrelative)
+meta<-sample_data(familyphylo)
+meta<-subset(meta, !SampleID %in% excluded_urine_samples)
+familysitesrelative<-familysitesrelative[,-1]
+filtered<-apply(familysitesrelative, 2, function(x) (sum(x>0.05)/nrow(familysitesrelative))>0.01)
+familysitesrelative<-familysitesrelative[,filtered]
+Left<-1-rowSums(familysitesrelative)
+func<-cbind(familysitesrelative,Left)
+All<-cbind(meta,familysitesrelative,Left)
+melted<-melt(All, id.vars=colnames(All)[1:67])
+l<-length(unique(melted$variable))
+cs<-iwanthue(l)
+cs<-as.vector(cs)
+a<-ggplot(melted, aes(x=SampleID, y=as.numeric(value),fill=variable))+geom_bar(stat="identity")+facet_wrap(~Site,scales="free")+scale_fill_manual(values=cs)+theme(axis.text.x = element_text(angle=90))
+```
+
+###ANCOM ANALYSIS Random Samples
+#Used to generate Figure S1
+```{r adapt-058}
+# FUNCTION TO SELECT RANDOM SAMPLE FROM EACH PATIENT FROM A PHYLOSEQ OBJECT
+randomify<-function(x){
+  samps<-sample_data(familyphylo[[x]])
+  TBIsamps<-samps
+  TBIsamps$Patient
+  p<-unique(TBIsamps$Patient)
+  z<-as.vector("")
+  for (i in p){
+    #print(i)
+    q<-subset(TBIsamps, Patient==i)
+    TBIsamps<-as.data.frame(TBIsamps)
+    sized<-(length(q$SampleID))
+   # print(sized)
+    z[i]<-sample(q$SampleID, 1, replace = FALSE, prob = NULL)
+    z<-as.vector(z)
+    #print(h)
+  }
+  z<-z[-1]
+  h<-TBIsamps[TBIsamps$SampleID%in%z,]
+  return(h)
+}
+```
+
+
+```{r adapt-059}
+countfunction<-function(x){
+  items<-unique(x)
+  for (i in items){
+    print(i)
+    j<-sum(x==i)
+    print(j)
+  }
+}
+```
+
+```{r adapt-060}
+ps_sub<-ps %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Type=="ENV")
+ps_ENV<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+#Figure S5
+```{r adapt-061}
+ps_ENVfamily <- ps_ENV %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+
+ps_ENVfamilyfamily <- ps_ENV %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})
+
+ENVotufamilies<-as.data.frame((t(otu_table(ps_ENVfamilyfamily))))
+tmptax<-tax_table(ps_ENVfamilyfamily)[,5]
+colnames(ENVotufamilies)<-tmptax
+s<-colMeans(ENVotufamilies)
+s<-sort(s, decreasing=TRUE)
+ENVotufamilies<-ENVotufamilies[,names(s)]
+ENVotufamilies<-ENVotufamilies[,c(1:20)]
+allcolscale<-iwanthue(194)
+names(allcolscale)<-tmptax
+length(allcolscale)
+allcolscale[187]<-"Grey"
+names(allcolscale)[187]<-"Remain"
+samples<-rownames(ENVotufamilies)
+ENVthing<-cbind(sample_data(ps_ENVfamilyfamily), ENVotufamilies)
+melted<-melt(ENVthing, id.vars=colnames(ENVthing)[1:68])
+a<-ggplot(melted, aes(x=variable, y=value, fill=variable))+facet_wrap(~Site)+geom_boxplot()+scale_fill_manual(values=allcolscale)
+``` 
+
+#ANCOM REFERENCE BASED COMPARISONS
+```{r adapt-062}
+# LOAD LIBRARIES AND TABLES
+Outcomes<-read.xlsx("data/private/GOSE_070518.xlsx",sheet=1)
+Global<-read.xlsx("data/private/Updatedtables3.xlsx",sheet=2)
+Temporalcov<-read.xlsx("data/private/Updatedtables3.xlsx",sheet=3)
+All<-left_join(Global,Temporalcov,by="Subject.(STUDYID)")
+colnames(All)[1]<-"STUDYID"
+MBDAY<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=6)
+Index<-paste(MBDAY$STUDYID,MBDAY$DAYNUM,sep="_")
+MBDAY<-cbind(Index,MBDAY)
+ENUM<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=10)
+Index<-paste(All$STUDYID,All$Sampling_date_days_since_ICP_monitor_placed,sep="_")
+All<-cbind(Index,All)
+Metastates<-left_join(MBDAY,All,by="Index")
+Metastates2<-Metastates
+colnames(Metastates2)[2]<-"Subject"
+Metastatesoutcomes<-left_join(Metastates2,Outcomes,by="Subject")
+```
+
+```{r adapt-063}
+# PARSING AND FILTERING,echo=FALSE,warning=FALSE
+ps<-""
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+sample_data(ps)$AGE<-as.numeric(sample_data(ps)$AGE)
+sample_data(ps)$Day<-as.numeric(sample_data(ps)$Day)
+sample_data(ps)$Batch<-as.numeric(sample_data(ps)$Batch)
+sample_data(ps)$Count<-as.numeric(sample_data(ps)$Count)
+#sample_data(ps) %>% group_by(AGE) %>% dplyr::summarize(n = length(unique(Patient)))
+ps = subset_taxa(ps, !is.na(Phylum) & !Phylum %in% c("", "uncharacterized"))
+ps<-ps %>% subset_samples(Site=="Oral"|Site=="Rectal"|Site=="Skin"|Site=="EC"|Site=="Bed_Railing"|Site=="Computer_surface"|Site=="Drain"|Site=="Medical_Equipment"|Site=="Pickle"|Site=="Room_surfaces"|Site=="Ventilator_tubing"|Site=="Glove_box"|(Site=="Cerebrospinal_Fluid"&Batch=="2")|Site=="Tracheal_aspirate"|Site=="Urine"|Site=="Fecal")%>%prune_taxa(taxa_sums(.) > 0, .)
+tab2<-sample_data(ps)
+ps_sub<-ps %>% subset_samples(AGE>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+tmpsampdata<-sample_data(ps)
+tmpsampdata$Patient<-str_pad(tmpsampdata$Patient,5,pad=0)
+tmpsampdata$Index<-paste0(tmpsampdata$Patient,"_",tmpsampdata$Day)
+sample_data(ps)<-tmpsampdata
+```
+
+
+```{r adapt-064}
+# GENERATE LIST OF COUNTS AND RELATIVE ABUNDANCES
+familysites<-list()
+familyphylo<-list()
+familysitesrelative<-list()
+j=0
+# melt to long format (for ggploting) 
+# prune out phyla below 2% in each sample
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+  print (i)
+j=j+1
+named<-i
+set<-ps_sub%>% subset_samples(Site==i) %>% subset_samples(AGE>2)%>%prune_taxa(taxa_sums(.) > 0, .) 
+b<-ps_family <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/1})# Transform to rel. abundance
+c<-ps_familyrelative <- set %>%
+  tax_glom(taxrank = "Family") %>%                     # agglomerate at phylum level
+  transform_sample_counts(function(x) {x/sum(x)})# Transform to rel. abundance
+a<-as.data.frame(t(otu_table(b)))
+OTUnames<-colnames(a)
+names<-as.data.frame(tax_table(b)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(a)<-TaxOTU
+colnames(a)<-TaxOTU
+a<-as.data.frame(a)
+a<-cbind(rownames(a),a)
+colnames(a)[1]<-"Sample.ID"
+d<-as.data.frame(t(otu_table(c)))
+OTUnames<-colnames(d)
+names<-as.data.frame(tax_table(c)[,5])
+family<-names$Family
+TaxOTU<-paste(family,OTUnames)
+colnames(d)<-TaxOTU
+colnames(d)<-TaxOTU
+d<-as.data.frame(d)
+d<-cbind(rownames(d),d)
+colnames(d)[1]<-"Sample.ID"
+tmp<-list(name=named,otus=a)
+familysites[[i]]<-tmp
+familyphylo[[i]]<-b
+familysitesrelative[[i]]<-d
+}
+```
+
+```{r adapt-065}
+# DIFFERENCES IN TAXONOMY B/W CONTROL AND TBI BASED ON INTUBATION STATUS
+alist<-list()
+atable<-list()
+intyes<-list()
+intno<-list()
+Intgraph<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.03*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+Intubatedyes<-subset(Metastates,Intubated.on.this.day==1)
+Intubatedno<-subset(Metastates,Intubated.on.this.day==0)
+TaxaIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedyes$Index)
+TaxaNotIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedno$Index)
+TaxaIntubatednames<-tax_table(TaxaIntubated)[,5]
+TaxaNotIntubatednames<-tax_table(TaxaNotIntubated)[,5]
+TaxaIntubatednamesOTUS<-(t(otu_table(TaxaIntubated)))
+TaxaNotIntubatednamesOTUS<-(t(otu_table(TaxaNotIntubated)))
+TaxaIntubatednamesOTUS<-as.data.frame(TaxaIntubatednamesOTUS)
+TaxaNotIntubatednamesOTUS<-as.data.frame(TaxaNotIntubatednamesOTUS)
+colnames(TaxaIntubatednamesOTUS)<-TaxaIntubatednames
+colnames(TaxaNotIntubatednamesOTUS)<-TaxaNotIntubatednames
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaNotIntubatednames
+MetaTaxaIntubated<-as.data.frame(sample_data(TaxaIntubated))
+MetaTaxaNotIntubated<-as.data.frame(sample_data(TaxaNotIntubated))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaIntubated<-rbind(MetaTaxaIntubated,MetaControlTaxa)
+MetaTaxaNotIntubated<-rbind(MetaTaxaNotIntubated,MetaControlTaxa)
+TaxaIntubatednamesOTUS<-rbind(TaxaIntubatednamesOTUS,ControlsOTUS)
+TaxaNotIntubatednamesOTUS<-rbind(TaxaNotIntubatednamesOTUS,ControlsOTUS)
+
+#Ancom Yes
+Meta<-MetaTaxaIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+intyes[[i]]<-longitudinal_comparison_test
+
+#Ancom No
+Meta<-MetaTaxaNotIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaNotIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaNotIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+intno[[i]]<-longitudinal_comparison_test
+
+intn<-subset(intno[[i]]$W.taxa, detected_0.6=="TRUE")
+inty<-subset(intyes[[i]]$W.taxa, detected_0.6=="TRUE")
+intn<-as.vector(intn$otu.names)
+inty<-as.vector(inty$otu.names)
+inty<-gsub('X\\.','',inty)
+inty<-gsub('\\.','',inty)
+intn<-gsub('X\\.','',intn)
+intn<-gsub('\\.','',intn)
+correcty<-colnames(MetaIntubatedOTUs)
+correctn<-colnames(MetaNotIntubatedOTUs)
+correcty<-gsub('\\[','',correcty)
+correcty<-gsub('\\]','',correcty)
+correctn<-gsub('\\[','',correctn)
+correctn<-gsub('\\]','',correctn)
+colnames(MetaIntubatedOTUs)<-correcty
+colnames(MetaNotIntubatedOTUs)<-correctn
+MetaIntubatedOTUselected<-MetaIntubatedOTUs[,inty]
+MetaNotIntubatedOTUselected<-MetaNotIntubatedOTUs[,intn]
+MetaIntubatedOTUs<-cbind(MetaIntubatedOTUs[,1:3],"Yes",MetaIntubatedOTUselected)
+MetaNotIntubatedOTUs<-cbind(MetaNotIntubatedOTUs[,1:3],"No",MetaNotIntubatedOTUselected)
+colnames(MetaIntubatedOTUs)[4]<-"Yes_No"
+colnames(MetaNotIntubatedOTUs)[4]<-"Yes_No"
+meltyes<-melt(MetaIntubatedOTUs,id.vars=colnames(MetaIntubatedOTUs)[1:4])
+meltno<-melt(MetaNotIntubatedOTUs,id.vars=colnames(MetaNotIntubatedOTUs)[1:4])
+Allint<-rbind(meltyes,meltno)
+Intgraph[[i]]<-ggplot(Allint,aes(x=variable, y=value,colour=Type))+geom_boxplot()+facet_grid(~Yes_No, scales="free")+scale_y_log10()+scale_color_manual(values=c("black","red"))+theme_classic()+theme(axis.text.x = element_text(angle=45,hjust=1))
+}
+```
+
+```{r adapt-066}
+# DIFFERENCES IN TAXONOMY B/W CONTROL AND TBI BASED ON ANTIBIOTIC STATUS
+alist<-list()
+atable<-list()
+antiyes<-list()
+antino<-list()
+Antigraph<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.03*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+Intubatedyes<-subset(Metastates,Antibiotics.on.this.day==1)
+Intubatedno<-subset(Metastates,Antibiotics.on.this.day==0)
+TaxaIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedyes$Index)
+TaxaNotIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedno$Index)
+TaxaIntubatednames<-tax_table(TaxaIntubated)[,5]
+TaxaNotIntubatednames<-tax_table(TaxaNotIntubated)[,5]
+TaxaIntubatednamesOTUS<-(t(otu_table(TaxaIntubated)))
+TaxaNotIntubatednamesOTUS<-(t(otu_table(TaxaNotIntubated)))
+TaxaIntubatednamesOTUS<-as.data.frame(TaxaIntubatednamesOTUS)
+TaxaNotIntubatednamesOTUS<-as.data.frame(TaxaNotIntubatednamesOTUS)
+colnames(TaxaIntubatednamesOTUS)<-TaxaIntubatednames
+colnames(TaxaNotIntubatednamesOTUS)<-TaxaNotIntubatednames
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaNotIntubatednames
+MetaTaxaIntubated<-as.data.frame(sample_data(TaxaIntubated))
+MetaTaxaNotIntubated<-as.data.frame(sample_data(TaxaNotIntubated))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaIntubated<-rbind(MetaTaxaIntubated,MetaControlTaxa)
+MetaTaxaNotIntubated<-rbind(MetaTaxaNotIntubated,MetaControlTaxa)
+TaxaIntubatednamesOTUS<-rbind(TaxaIntubatednamesOTUS,ControlsOTUS)
+TaxaNotIntubatednamesOTUS<-rbind(TaxaNotIntubatednamesOTUS,ControlsOTUS)
+
+#Ancom Yes
+Meta<-MetaTaxaIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+antiyes[[i]]<-longitudinal_comparison_test
+
+#Ancom No
+Meta<-MetaTaxaNotIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaNotIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaNotIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+antino[[i]]<-longitudinal_comparison_test
+
+intn<-subset(antino[[i]]$W.taxa, detected_0.6=="TRUE")
+inty<-subset(antiyes[[i]]$W.taxa, detected_0.6=="TRUE")
+intn<-as.vector(intn$otu.names)
+inty<-as.vector(inty$otu.names)
+inty<-gsub('X\\.','',inty)
+inty<-gsub('\\.','',inty)
+intn<-gsub('X\\.','',intn)
+intn<-gsub('\\.','',intn)
+correcty<-colnames(MetaIntubatedOTUs)
+correctn<-colnames(MetaNotIntubatedOTUs)
+correcty<-gsub('\\[','',correcty)
+correcty<-gsub('\\]','',correcty)
+correctn<-gsub('\\[','',correctn)
+correctn<-gsub('\\]','',correctn)
+colnames(MetaIntubatedOTUs)<-correcty
+colnames(MetaNotIntubatedOTUs)<-correctn
+MetaIntubatedOTUselected<-MetaIntubatedOTUs[,inty]
+MetaNotIntubatedOTUselected<-MetaNotIntubatedOTUs[,intn]
+MetaIntubatedOTUs<-cbind(MetaIntubatedOTUs[,1:3],"Yes",MetaIntubatedOTUselected)
+MetaNotIntubatedOTUs<-cbind(MetaNotIntubatedOTUs[,1:3],"No",MetaNotIntubatedOTUselected)
+colnames(MetaIntubatedOTUs)[4]<-"Yes_No"
+colnames(MetaNotIntubatedOTUs)[4]<-"Yes_No"
+meltyes<-melt(MetaIntubatedOTUs,id.vars=colnames(MetaIntubatedOTUs)[1:4])
+meltno<-melt(MetaNotIntubatedOTUs,id.vars=colnames(MetaNotIntubatedOTUs)[1:4])
+if((i=="Skin")){
+Allanti<-meltno
+}else if((i=="Rectal")){
+Allanti<-meltyes
+}else{
+Allanti<-rbind(meltno,meltyes)
+}
+Antigraph[[i]]<-ggplot(Allanti,aes(x=variable, y=value,colour=Type))+geom_boxplot()+facet_grid(~Yes_No, scales="free")+scale_y_log10()+scale_color_manual(values=c("black","red"))+theme_classic()+theme(axis.text.x = element_text(angle=45,hjust=1))
+}
+```
+
+```{r adapt-067}
+# DIFFERENCES IN TAXONOMY B/W CONTROL AND TBI BASED ON ENTERAL NUTRITION STATUS
+alist<-list()
+atable<-list()
+entyes<-list()
+entno<-list()
+Entgraph<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.03*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+Intubatedyes<-subset(Metastates,Enteral_nutrition_on_this_day==1)
+Intubatedno<-subset(Metastates,Enteral_nutrition_on_this_day==0)
+TaxaIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedyes$Index)
+TaxaNotIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedno$Index)
+TaxaIntubatednames<-tax_table(TaxaIntubated)[,5]
+TaxaNotIntubatednames<-tax_table(TaxaNotIntubated)[,5]
+TaxaIntubatednamesOTUS<-(t(otu_table(TaxaIntubated)))
+TaxaNotIntubatednamesOTUS<-(t(otu_table(TaxaNotIntubated)))
+TaxaIntubatednamesOTUS<-as.data.frame(TaxaIntubatednamesOTUS)
+TaxaNotIntubatednamesOTUS<-as.data.frame(TaxaNotIntubatednamesOTUS)
+colnames(TaxaIntubatednamesOTUS)<-TaxaIntubatednames
+colnames(TaxaNotIntubatednamesOTUS)<-TaxaNotIntubatednames
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaNotIntubatednames
+MetaTaxaIntubated<-as.data.frame(sample_data(TaxaIntubated))
+MetaTaxaNotIntubated<-as.data.frame(sample_data(TaxaNotIntubated))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaIntubated<-rbind(MetaTaxaIntubated,MetaControlTaxa)
+MetaTaxaNotIntubated<-rbind(MetaTaxaNotIntubated,MetaControlTaxa)
+TaxaIntubatednamesOTUS<-rbind(TaxaIntubatednamesOTUS,ControlsOTUS)
+TaxaNotIntubatednamesOTUS<-rbind(TaxaNotIntubatednamesOTUS,ControlsOTUS)
+
+#Ancom Yes
+Meta<-MetaTaxaIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+entyes[[i]]<-longitudinal_comparison_test
+
+#Ancom No
+Meta<-MetaTaxaNotIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaNotIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaNotIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+entno[[i]]<-longitudinal_comparison_test
+
+intn<-subset(entno[[i]]$W.taxa, detected_0.6=="TRUE")
+inty<-subset(entyes[[i]]$W.taxa, detected_0.6=="TRUE")
+intn<-as.vector(intn$otu.names)
+inty<-as.vector(inty$otu.names)
+inty<-gsub('X\\.','',inty)
+inty<-gsub('\\.','',inty)
+intn<-gsub('X\\.','',intn)
+intn<-gsub('\\.','',intn)
+correcty<-colnames(MetaIntubatedOTUs)
+correctn<-colnames(MetaNotIntubatedOTUs)
+correcty<-gsub('\\[','',correcty)
+correcty<-gsub('\\]','',correcty)
+correctn<-gsub('\\[','',correctn)
+correctn<-gsub('\\]','',correctn)
+colnames(MetaIntubatedOTUs)<-correcty
+colnames(MetaNotIntubatedOTUs)<-correctn
+MetaIntubatedOTUselected<-MetaIntubatedOTUs[,inty]
+MetaNotIntubatedOTUselected<-MetaNotIntubatedOTUs[,intn]
+MetaIntubatedOTUs<-cbind(MetaIntubatedOTUs[,1:3],"Yes",MetaIntubatedOTUselected)
+MetaNotIntubatedOTUs<-cbind(MetaNotIntubatedOTUs[,1:3],"No",MetaNotIntubatedOTUselected)
+colnames(MetaIntubatedOTUs)[4]<-"Yes_No"
+colnames(MetaNotIntubatedOTUs)[4]<-"Yes_No"
+meltyes<-melt(MetaIntubatedOTUs,id.vars=colnames(MetaIntubatedOTUs)[1:4])
+meltno<-melt(MetaNotIntubatedOTUs,id.vars=colnames(MetaNotIntubatedOTUs)[1:4])
+if((i=="Rectal")){
+Allent<-meltno
+}else if((i=="Skin")){
+Allent<-meltno
+}else{
+Allent<-rbind(meltno,meltyes)
+}
+Entgraph[[i]]<-ggplot(Allent,aes(x=variable, y=value,colour=Type))+geom_boxplot()+facet_grid(~Yes_No, scales="free")+scale_y_log10()+scale_color_manual(values=c("black","red"))+theme_classic()+theme(axis.text.x = element_text(angle=45,hjust=1))
+}
+```
+
+```{r adapt-068}
+# DIFFERENCES IN TAXONOMY B/W CONTROL AND TBI BASED ON PARENTERAL NUTRITION STATUS
+alist<-list()
+atable<-list()
+parentyes<-list()
+parentno<-list()
+Parentgraph<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.03*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+Intubatedyes<-subset(Metastates,Parenteral_nutrition_on_this_day==1)
+Intubatedno<-subset(Metastates,Parenteral_nutrition_on_this_day==0)
+TaxaIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedyes$Index)
+TaxaNotIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedno$Index)
+TaxaIntubatednames<-tax_table(TaxaIntubated)[,5]
+TaxaNotIntubatednames<-tax_table(TaxaNotIntubated)[,5]
+TaxaIntubatednamesOTUS<-(t(otu_table(TaxaIntubated)))
+TaxaNotIntubatednamesOTUS<-(t(otu_table(TaxaNotIntubated)))
+TaxaIntubatednamesOTUS<-as.data.frame(TaxaIntubatednamesOTUS)
+TaxaNotIntubatednamesOTUS<-as.data.frame(TaxaNotIntubatednamesOTUS)
+colnames(TaxaIntubatednamesOTUS)<-TaxaIntubatednames
+colnames(TaxaNotIntubatednamesOTUS)<-TaxaNotIntubatednames
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaNotIntubatednames
+MetaTaxaIntubated<-as.data.frame(sample_data(TaxaIntubated))
+MetaTaxaNotIntubated<-as.data.frame(sample_data(TaxaNotIntubated))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaIntubated<-rbind(MetaTaxaIntubated,MetaControlTaxa)
+MetaTaxaNotIntubated<-rbind(MetaTaxaNotIntubated,MetaControlTaxa)
+TaxaIntubatednamesOTUS<-rbind(TaxaIntubatednamesOTUS,ControlsOTUS)
+TaxaNotIntubatednamesOTUS<-rbind(TaxaNotIntubatednamesOTUS,ControlsOTUS)
+
+#Ancom Yes
+Meta<-MetaTaxaIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+parentyes[[i]]<-longitudinal_comparison_test
+
+#Ancom No
+Meta<-MetaTaxaNotIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaNotIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaNotIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+parentno[[i]]<-longitudinal_comparison_test
+
+intn<-subset(parentno[[i]]$W.taxa, detected_0.6=="TRUE")
+inty<-subset(parentyes[[i]]$W.taxa, detected_0.6=="TRUE")
+intn<-as.vector(intn$otu.names)
+inty<-as.vector(inty$otu.names)
+inty<-gsub('X\\.','',inty)
+inty<-gsub('\\.','',inty)
+intn<-gsub('X\\.','',intn)
+intn<-gsub('\\.','',intn)
+correcty<-colnames(MetaIntubatedOTUs)
+correctn<-colnames(MetaNotIntubatedOTUs)
+correcty<-gsub('\\[','',correcty)
+correcty<-gsub('\\]','',correcty)
+correctn<-gsub('\\[','',correctn)
+correctn<-gsub('\\]','',correctn)
+colnames(MetaIntubatedOTUs)<-correcty
+colnames(MetaNotIntubatedOTUs)<-correctn
+MetaIntubatedOTUselected<-MetaIntubatedOTUs[,inty]
+MetaNotIntubatedOTUselected<-MetaNotIntubatedOTUs[,intn]
+MetaIntubatedOTUs<-cbind(MetaIntubatedOTUs[,1:3],"Yes",MetaIntubatedOTUselected)
+MetaNotIntubatedOTUs<-cbind(MetaNotIntubatedOTUs[,1:3],"No",MetaNotIntubatedOTUselected)
+colnames(MetaIntubatedOTUs)[4]<-"Yes_No"
+colnames(MetaNotIntubatedOTUs)[4]<-"Yes_No"
+meltyes<-melt(MetaIntubatedOTUs,id.vars=colnames(MetaIntubatedOTUs)[1:4])
+meltno<-melt(MetaNotIntubatedOTUs,id.vars=colnames(MetaNotIntubatedOTUs)[1:4])
+if((i=="Skin")){
+Allparent<-meltno
+}else{
+Allparent<-rbind(meltno,meltyes)
+}
+Parentgraph[[i]]<-ggplot(Allparent,aes(x=variable, y=value,colour=Type))+geom_boxplot()+facet_grid(~Yes_No, scales="free")+scale_y_log10()+scale_color_manual(values=c("black","red"))+theme_classic()+theme(axis.text.x = element_text(angle=45,hjust=1))
+}
+```
+
+
+```{r adapt-069}
+# DIFFERENCES IN TAXONOMY B/W CONTROL AND TBI BASED ON FOLEY CATHETER STATUS
+alist<-list()
+atable<-list()
+foleyyes<-list()
+foleyno<-list()
+Foleygraph<-list()
+Meta<-subset(Meta, !rownames(Meta) %in% excluded_oral_samples )
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+Sites=c("Rectal","Oral","Skin")
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.03*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+Intubatedyes<-subset(Metastates,Foley_catheter_on_this_day==1)
+Intubatedno<-subset(Metastates,Foley_catheter_on_this_day==0)
+TaxaIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedyes$Index)
+TaxaNotIntubated<-NotControls%>%subset_samples(SampleID%in%Intubatedno$Index)
+TaxaIntubatednames<-tax_table(TaxaIntubated)[,5]
+TaxaNotIntubatednames<-tax_table(TaxaNotIntubated)[,5]
+TaxaIntubatednamesOTUS<-(t(otu_table(TaxaIntubated)))
+TaxaNotIntubatednamesOTUS<-(t(otu_table(TaxaNotIntubated)))
+TaxaIntubatednamesOTUS<-as.data.frame(TaxaIntubatednamesOTUS)
+TaxaNotIntubatednamesOTUS<-as.data.frame(TaxaNotIntubatednamesOTUS)
+colnames(TaxaIntubatednamesOTUS)<-TaxaIntubatednames
+colnames(TaxaNotIntubatednamesOTUS)<-TaxaNotIntubatednames
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaNotIntubatednames
+MetaTaxaIntubated<-as.data.frame(sample_data(TaxaIntubated))
+MetaTaxaNotIntubated<-as.data.frame(sample_data(TaxaNotIntubated))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaIntubated<-rbind(MetaTaxaIntubated,MetaControlTaxa)
+MetaTaxaNotIntubated<-rbind(MetaTaxaNotIntubated,MetaControlTaxa)
+TaxaIntubatednamesOTUS<-rbind(TaxaIntubatednamesOTUS,ControlsOTUS)
+TaxaNotIntubatednamesOTUS<-rbind(TaxaNotIntubatednamesOTUS,ControlsOTUS)
+
+#Ancom Yes
+Meta<-MetaTaxaIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+foleyyes[[i]]<-longitudinal_comparison_test
+
+#Ancom No
+Meta<-MetaTaxaNotIntubated
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-TaxaNotIntubatednamesOTUS
+OTUsrelative<-apply(OTUs,2,function(x) x/sum(x))
+MetaNotIntubatedOTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+foleyno[[i]]<-longitudinal_comparison_test
+
+intn<-subset(foleyno[[i]]$W.taxa, detected_0.6=="TRUE")
+inty<-subset(foleyyes[[i]]$W.taxa, detected_0.6=="TRUE")
+intn<-as.vector(intn$otu.names)
+inty<-as.vector(inty$otu.names)
+inty<-gsub('X\\.','',inty)
+inty<-gsub('\\.','',inty)
+intn<-gsub('X\\.','',intn)
+intn<-gsub('\\.','',intn)
+correcty<-colnames(MetaIntubatedOTUs)
+correctn<-colnames(MetaNotIntubatedOTUs)
+correcty<-gsub('\\[','',correcty)
+correcty<-gsub('\\]','',correcty)
+correctn<-gsub('\\[','',correctn)
+correctn<-gsub('\\]','',correctn)
+colnames(MetaIntubatedOTUs)<-correcty
+colnames(MetaNotIntubatedOTUs)<-correctn
+MetaIntubatedOTUselected<-MetaIntubatedOTUs[,inty]
+MetaNotIntubatedOTUselected<-MetaNotIntubatedOTUs[,intn]
+MetaIntubatedOTUs<-cbind(MetaIntubatedOTUs[,1:3],"Yes",MetaIntubatedOTUselected)
+MetaNotIntubatedOTUs<-cbind(MetaNotIntubatedOTUs[,1:3],"No",MetaNotIntubatedOTUselected)
+colnames(MetaIntubatedOTUs)[4]<-"Yes_No"
+colnames(MetaNotIntubatedOTUs)[4]<-"Yes_No"
+meltyes<-melt(MetaIntubatedOTUs,id.vars=colnames(MetaIntubatedOTUs)[1:4])
+meltno<-melt(MetaNotIntubatedOTUs,id.vars=colnames(MetaNotIntubatedOTUs)[1:4])
+if((i=="Skin")){
+Allfoley<-meltno
+}else {
+Allfoley<-rbind(meltno,meltyes)
+}
+Foleygraph[[i]]<-ggplot(Allfoley,aes(x=variable, y=value,colour=Type))+geom_boxplot()+facet_grid(~Yes_No, scales="free")+scale_y_log10()+theme_classic()+scale_color_manual(values=c("black","red"))+theme(axis.text.x = element_text(angle=45,hjust=1))
+}
+```
+
+```{r adapt-070}
+# GENERATE VENN DIAGRAMS FROM ANCOM RESULTS
+Vennfunction<-function(x,y){
+  x=x$W.taxa
+  y=y$W.taxa
+  a<-subset(x,detected_0.6=="TRUE")
+  b<-subset(y,detected_0.6=="TRUE")
+ print(a)
+print ("XXXXXX")
+print(b)
+  a=as.vector(a$otu.names)
+  b=as.vector(b$otu.names)
+  l<-intersect(a,b)
+print(l)
+
+  group.venn(list(Yes=a, No=b), label=TRUE, 
+    fill = c("orange", "blue"),
+    cat.pos = c(0, 0),cex=0.1,
+    lab.cex=0.1)
+}
+inta<-list()
+intb<-list()
+vint<-list()
+antiba<-list()
+antibb<-list()
+vanti<-list()
+enta<-list()
+entb<-list()
+vent<-list()
+parenta<-list()
+parentb<-list()
+ventparent<-list()
+foleya<-list()
+foleyb<-list()
+venfoley<-list()
+for (i in Sites){
+#Intubated
+  print(i)
+  print(intyes[[i]])$W.taxa
+  print(intno[[i]])$W.taxa
+  a<-subset((intyes[[i]])$W.taxa,detected_0.6=="TRUE")
+  b<-subset((intno[[i]])$W.taxa,detected_0.6=="TRUE")
+  inta[[i]]<-a
+  intb[[i]]<-b
+  vint[[i]]<-venn(list(a$otu.names,b$otu.names))
+  #AntiB
+  print(antiyes[[i]])$W.taxa
+  print(antino[[i]])$W.taxa
+#  a<-subset((antiyes[[i]]),detected_0.6=="TRUE")
+#  b<-subset((antino[[i]]),detected_0.6=="TRUE")
+  antiyes[[i]]<-a
+  antino[[i]]<-b
+  vanti[[i]]<-venn(list(a$otu.names,b$otu.names))
+  #Ent
+  print(antiyes[[i]])$W.taxa
+  print(antino[[i]])$W.taxa
+  a<-subset((entyes[[i]])$W.taxa,detected_0.6=="TRUE")
+  b<-subset((entno[[i]])$W.taxa,detected_0.6=="TRUE")
+  enta[[i]]<-a
+  entb[[i]]<-b
+  vent[[i]]<-venn(list(a$otu.names,b$otu.names))
+  #Parent
+  print(parentyes[[i]])$W.taxa
+  print(parentno[[i]])$W.taxa
+  a<-subset((parentyes[[i]])$W.taxa,detected_0.6=="TRUE")
+  b<-subset((parentno[[i]])$W.taxa,detected_0.6=="TRUE")
+  parenta[[i]]<-a
+  parentb[[i]]<-b
+  ventparent[[i]]<-venn(list(a$otu.names,b$otu.names))
+}
+```
+
+```{r adapt-071}
+library(RAM)
+ print(i)
+graphvenn<-list()
+print(intyes[[i]])$W.taxa
+print(intno[[i]])$W.taxa
+a<-subset((intyes[[i]])$W.taxa,detected_0.6=="TRUE")
+b<-subset((intno[[i]])$W.taxa,detected_0.6=="TRUE")
+inta[[i]]<-a
+intb[[i]]<-b
+vint[[i]]<-venn(list(a$otu.names,b$otu.names))
+```
+pdf("out.pdf", width=8, height=8)
+Vennfunction(intyes[["Rectal"]],intno[["Rectal"]])
+Vennfunction(antiyes[["Rectal"]],antino[["Rectal"]])
+Vennfunction(entyes[["Rectal"]],entno[["Rectal"]])
+Vennfunction(parentyes[["Rectal"]],parentno[["Rectal"]])
+Vennfunction(foleyyes[["Rectal"]],foleyno[["Rectal"]])
+Vennfunction(intyes[["Oral"]],intno[["Oral"]])
+Vennfunction(antiyes[["Oral"]],antino[["Oral"]])
+Vennfunction(entyes[["Oral"]],entno[["Oral"]])
+Vennfunction(parentyes[["Oral"]],parentno[["Oral"]])
+Vennfunction(foleyyes[["Oral"]],foleyno[["Oral"]])
+Vennfunction(intyes[["Skin"]],intno[["Skin"]])
+Vennfunction(antiyes[["Skin"]],antino[["Skin"]])
+Vennfunction(entyes[["Skin"]],entno[["Skin"]])
+Vennfunction(parentyes[["Skin"]],parentno[["Skin"]])
+Vennfunction(foleyyes[["Skin"]],foleyno[["Skin"]])
+dev.off()
+
+
+```{r adapt-072}
+# COMPARE DIFFERENCES IN DATES OVER TIME
+alist<-list()
+atable<-list()
+parentyes<-list()
+parentno<-list()
+Days<-list()
+Interval1<-list()
+Interval2<-list()
+Interval3<-list()
+Interval4<-list()
+Daygraph<-list()
+familyphylo[["Oral"]]<-familyphylo[["Oral"]]%>%subset_samples(!SampleID %in% excluded_oral_samples)
+
+Sites=c("Rectal","Oral","Skin")
+
+for (i in Sites){
+compare<-sample_data(familyphylo[[i]])
+compare$SampleID<-gsub("TBI_01_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_PAT_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_01_CON_","",compare$SampleID)
+compare$SampleID<-gsub("TBI_02_CON_","",compare$SampleID)
+compare$SampleID<-gsub("_R","",compare$SampleID)
+compare$SampleID<-gsub("_O","",compare$SampleID)
+compare$SampleID<-gsub("_S","",compare$SampleID)
+sample_data(familyphylo[[i]])<-compare
+Taxacompare<-familyphylo[[i]]
+Taxacompare = filter_taxa(Taxacompare, function(x) sum(x > 3) > (0.05*length(x)), TRUE)
+Controls<-Taxacompare%>%subset_samples(Type=="CON")
+NotControls<-Taxacompare%>%subset_samples(Type=="PAT")
+DayInterval1<-subset(Metastates,DAYNUM%in%c(1:4))
+DayInterval2<-subset(Metastates,DAYNUM%in%c(5:8))
+DayInterval3<-subset(Metastates,DAYNUM%in%c(9:13))
+DayInterval4<-subset(Metastates,DAYNUM%in%c(14:29))
+TaxaInterval1<-NotControls%>%subset_samples(SampleID%in%DayInterval1$Index)
+TaxaInterval2<-NotControls%>%subset_samples(SampleID%in%DayInterval2$Index)
+TaxaInterval3<-NotControls%>%subset_samples(SampleID%in%DayInterval3$Index)
+TaxaInterval4<-NotControls%>%subset_samples(SampleID%in%DayInterval4$Index)
+TaxaInterval1names<-tax_table(TaxaInterval1)[,5]
+TaxaInterval2names<-tax_table(TaxaInterval2)[,5]
+TaxaInterval3names<-tax_table(TaxaInterval3)[,5]
+TaxaInterval4names<-tax_table(TaxaInterval4)[,5]
+TaxaInterval1namesOTUS<-(t(otu_table(TaxaInterval1)))
+TaxaInterval2namesOTUS<-(t(otu_table(TaxaInterval2)))
+TaxaInterval3namesOTUS<-(t(otu_table(TaxaInterval3)))
+TaxaInterval4namesOTUS<-(t(otu_table(TaxaInterval4)))
+TaxaInterval1namesOTUS<-as.data.frame(TaxaInterval1namesOTUS)
+TaxaInterval2namesOTUS<-as.data.frame(TaxaInterval2namesOTUS)
+TaxaInterval3namesOTUS<-as.data.frame(TaxaInterval3namesOTUS)
+TaxaInterval4namesOTUS<-as.data.frame(TaxaInterval4namesOTUS)
+colnames(TaxaInterval1namesOTUS)<-TaxaInterval1names
+colnames(TaxaInterval2namesOTUS)<-TaxaInterval2names
+colnames(TaxaInterval3namesOTUS)<-TaxaInterval3names
+colnames(TaxaInterval4namesOTUS)<-TaxaInterval4names
+ControlsOTUS<-(t(otu_table(Controls)))
+colnames(ControlsOTUS)<-TaxaInterval1names
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaInterval1<-as.data.frame(sample_data(TaxaInterval1))
+MetaTaxaInterval2<-as.data.frame(sample_data(TaxaInterval2))
+MetaTaxaInterval3<-as.data.frame(sample_data(TaxaInterval3))
+MetaTaxaInterval4<-as.data.frame(sample_data(TaxaInterval4))
+MetaControlTaxa<-as.data.frame(sample_data(Controls))
+MetaTaxaInterval1<-rbind(MetaTaxaInterval1,MetaControlTaxa)
+MetaTaxaInterval2<-rbind(MetaTaxaInterval2,MetaControlTaxa)
+MetaTaxaInterval3<-rbind(MetaTaxaInterval3,MetaControlTaxa)
+MetaTaxaInterval4<-rbind(MetaTaxaInterval4,MetaControlTaxa)
+TaxaInterval1namesOTUS<-rbind(TaxaInterval1namesOTUS,ControlsOTUS)
+TaxaInterval2namesOTUS<-rbind(TaxaInterval2namesOTUS,ControlsOTUS)
+TaxaInterval3namesOTUS<-rbind(TaxaInterval3namesOTUS,ControlsOTUS)
+TaxaInterval4namesOTUS<-rbind(TaxaInterval4namesOTUS,ControlsOTUS)
+
+
+#Ancom Interval 1
+Meta<-MetaTaxaInterval1
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+OTUs<-as.data.frame(TaxaInterval1namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int1OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval1[[i]]<-longitudinal_comparison_test
+
+#Day 2 Interval
+Meta<-MetaTaxaInterval2
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-as.data.frame(TaxaInterval2namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int2OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval2[[i]]<-longitudinal_comparison_test
+
+#Day 3 Interval
+Meta<-MetaTaxaInterval3
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-as.data.frame(TaxaInterval3namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int3OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval3[[i]]<-longitudinal_comparison_test
+
+#Day 4 Interval
+Meta<-MetaTaxaInterval4
+Meta<-Meta[,-c(1:49,52:62,64:ncol(Meta))]
+rownames(Meta)<-Meta$SampleID
+OTUs<-as.data.frame(TaxaInterval4namesOTUS)
+OTUsrelative<-apply(OTUs,1,function(x) x/sum(x))
+OTUsrelative<-t(OTUsrelative)
+Int4OTUs<-cbind(Meta,OTUsrelative)
+rownames(OTUs)<-Meta$SampleID
+#rownames(OTUs)<-OTUs[,1]
+#rownames(Metasimple)<-Metasimple[,1]
+#Metasimple<-Metasimple[OTUs$otus.Sample.ID,]
+write.csv(OTUs, "results/private/tmp1.txt")
+write.csv(Meta, "results/private/tmp2.txt")
+OTU<-read.csv("results/private/tmp1.txt",header=T)
+#OTU<-OTU[,-1]
+colnames(OTU)[1]<-"Sample.ID"
+
+META<-read.csv("results/private/tmp2.txt",header=T)
+META<-as.data.frame(META[,-1])
+colnames(META)[2]<-"Site"
+colnames(META)[3]<-"Type"
+colnames(META)[1]<-"Sample.ID"
+OTUnames<-colnames(OTU)
+OTUnames<-gsub("otus\\.\\.","",OTUnames)
+OTUnames<-gsub("otus\\.","",OTUnames)
+colnames(OTU)<-OTUnames
+longitudinal_comparison_test<-ANCOM.main(OTUdat=OTU,
+                                        Vardat=META,
+                                        adjusted=F,
+                                        repeated=F,
+                                        main.var="Type",
+                                        repeat.var="Days",
+                                        longitudinal=T,
+                                        #random.formula="~1|Patient",
+                                        multcorr=2,
+                                        sig=0.05,
+                                        prev.cut=0.90)
+
+Interval4[[i]]<-longitudinal_comparison_test
+
+
+int1<-subset(Interval1[[i]]$W.taxa, detected_0.6=="TRUE")
+int2<-subset(Interval2[[i]]$W.taxa, detected_0.6=="TRUE")
+int3<-subset(Interval3[[i]]$W.taxa, detected_0.6=="TRUE")
+int4<-subset(Interval4[[i]]$W.taxa, detected_0.6=="TRUE")
+
+int1<-as.vector(int1$otu.names)
+int2<-as.vector(int2$otu.names)
+int3<-as.vector(int3$otu.names)
+int4<-as.vector(int4$otu.names)
+
+int1<-gsub('X\\.','',int1)
+int1<-gsub('\\.','',int1)
+int2<-gsub('X\\.','',int2)
+int2<-gsub('\\.','',int2)
+
+int3<-gsub('X\\.','',int3)
+int3<-gsub('\\.','',int3)
+int4<-gsub('X\\.','',int4)
+int4<-gsub('\\.','',int4)
+
+correct1<-colnames(Int1OTUs)
+correct2<-colnames(Int2OTUs)
+correct3<-colnames(Int3OTUs)
+correct4<-colnames(Int4OTUs)
+
+correct1<-gsub('\\[','',correct1)
+correct1<-gsub('\\]','',correct1)
+correct2<-gsub('\\[','',correct2)
+correct2<-gsub('\\]','',correct2)
+correct3<-gsub('\\[','',correct3)
+correct3<-gsub('\\]','',correct3)
+correct4<-gsub('\\[','',correct4)
+correct4<-gsub('\\]','',correct4)
+
+colnames(Int1OTUs)<-correct1
+colnames(Int2OTUs)<-correct2
+colnames(Int3OTUs)<-correct3
+colnames(Int4OTUs)<-correct4
+
+Int1OTUs<-cbind(Int1OTUs[,1:3],"Interval1",Int1OTUs[,int1])
+Int2OTUs<-cbind(Int2OTUs[,1:3],"Interval2",Int2OTUs[,int2])
+Int3OTUs<-cbind(Int3OTUs[,1:3],"Interval3",Int3OTUs[,int3])
+Int4OTUs<-cbind(Int4OTUs[,1:3],"Interval4",Int4OTUs[,int4])
+
+colnames(Int1OTUs)[4]<-"Interval"
+colnames(Int2OTUs)[4]<-"Interval"
+colnames(Int3OTUs)[4]<-"Interval"
+colnames(Int4OTUs)[4]<-"Interval"
+
+meltday1<-melt(Int1OTUs,id.vars=colnames(Int1OTUs)[1:4])
+meltday2<-melt(Int2OTUs,id.vars=colnames(Int2OTUs)[1:4])
+meltday3<-melt(Int3OTUs,id.vars=colnames(Int3OTUs)[1:4])
+meltday4<-melt(Int4OTUs,id.vars=colnames(Int4OTUs)[1:4])
+
+if (i=="Skin"){
+  Allparent<-rbind(meltday3,meltday4)
+}else{
+    Allparent<-rbind(meltday1,meltday2,meltday3,meltday4)
+    }
+
+Daygraph[[i]]<-ggplot(Allparent,aes(x=variable, y=value,colour=Type,group=Type))+facet_grid(~Interval, scales="free")+scale_color_manual(values=c("black","red"))+theme_light()+geom_point(position=position_dodge(width=0.2),size=0.1,alpha=0.5)+theme(axis.text.x = element_text(angle=90,hjust=1))+stat_summary(aes(x=variable,y=value,colour=Type),fun.data = "mean_cl_boot", size =0.5,position=position_dodge(width=0.2))+ylim(0,1.0)
+}
+```
+
+
+```{r adapt-073}
+i="Skin"
+a<-Interval1[[i]]$W.taxa
+b<-Interval2[[i]]$W.taxa
+c<-Interval3[[i]]$W.taxa
+d<-Interval4[[i]]$W.taxa
+a<-subset(a, detected_0.6=="TRUE")
+b<-subset(b, detected_0.6=="TRUE")
+c<-subset(c, detected_0.6=="TRUE")
+d<-subset(d, detected_0.6=="TRUE")
+a=as.vector(a$otu.names)
+b=as.vector(b$otu.names)
+c=as.vector(c$otu.names)
+d=as.vector(d$otu.names)
+v<-venn(list(a,b,c,d))
+v
+venn(list(a,b,c,d))
+```
+
+```{r adapt-074}
+i="Skin"
+c<-Interval3[[i]]$W.taxa
+d<-Interval4[[i]]$W.taxa
+c<-subset(c, detected_0.6=="TRUE")
+d<-subset(d, detected_0.6=="TRUE")
+c=as.vector(c$otu.names)
+d=as.vector(d$otu.names)
+v<-venn(list(c,d))
+v
+venn(list(c,d))
+```
+
+
+#COMPARE DISTANCES BETWEEN CONTROLS AND TBI
+```{r adapt-075}
+# LOAD IN LIBRARIES AND TABLES 4
+Global<-read.xlsx("data/private/Updatedtables3.xlsx",sheet=2)
+Temporalcov<-read.xlsx("data/private/Updatedtables3.xlsx",sheet=3)
+All<-left_join(Global,Temporalcov,by="Subject.(STUDYID)")
+colnames(All)[1]<-"STUDYID"
+MBDAY<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=6)
+Index<-paste(MBDAY$STUDYID,MBDAY$DAYNUM,sep="_")
+MBDAY<-cbind(Index,MBDAY)
+ENUM<-read.xlsx("data/private/ADAPT Micro 51418.xlsx", sheet=10)
+Index<-paste(All$STUDYID,All$Sampling_date_days_since_ICP_monitor_placed,sep="_")
+All<-cbind(Index,All)
+Metastates<-left_join(MBDAY,All,by="Index")
+```
+
+```{r adapt-076}
+# LOAD IN LIBRARIES AND TABLES 2,echo=FALSE,warning=FALSE
+ps<-""
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+sample_data(ps)$AGE<-as.numeric(sample_data(ps)$AGE)
+sample_data(ps)$Day<-as.numeric(sample_data(ps)$Day)
+sample_data(ps)$Batch<-as.numeric(sample_data(ps)$Batch)
+sample_data(ps)$Count<-as.numeric(sample_data(ps)$Count)
+#sample_data(ps) %>% group_by(AGE) %>% dplyr::summarize(n = length(unique(Patient)))
+#ps = subset_taxa(ps, !is.na(Phylum) & !Phylum %in% c("", "uncharacterized"))
+ps<-ps %>% subset_samples(Site=="Oral"|Site=="Rectal"|Site=="Skin"|Site=="EC"|Site=="Bed_Railing"|Site=="Computer_surface"|Site=="Drain"|Site=="Medical_Equipment"|Site=="Pickle"|Site=="Room_surfaces"|Site=="Ventilator_tubing"|Site=="Glove_box"|(Site=="Cerebrospinal_Fluid"&Batch=="2")|Site=="Tracheal_aspirate"|Site=="Urine"|Site=="Fecal")%>%prune_taxa(taxa_sums(.) > 0, .)
+tab2<-sample_data(ps)
+ps_sub<-ps %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+tmpsampdata<-sample_data(ps)
+tmpsampdata$Patient<-str_pad(tmpsampdata$Patient,5,pad=0)
+tmpsampdata$Index<-paste0(tmpsampdata$Patient,"_",tmpsampdata$Day)
+sample_data(ps)<-tmpsampdata
+```
+
+
+#Find Intubated samples
+```{r adapt-077}
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+```
+
+
+
+```{r adapt-078}
+# LOAD IN LIBRARIES AND TABLES 3,echo=FALSE,warning=FALSE
+All<-list()
+ps<-""
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+sample_data(ps)$AGE<-as.numeric(sample_data(ps)$AGE)
+sample_data(ps)$Day<-as.numeric(sample_data(ps)$Day)
+sample_data(ps)$Batch<-as.numeric(sample_data(ps)$Batch)
+sample_data(ps)$Count<-as.numeric(sample_data(ps)$Count)
+#sample_data(ps) %>% group_by(AGE) %>% dplyr::summarize(n = length(unique(Patient)))
+ps = subset_taxa(ps, !is.na(Phylum) & !Phylum %in% c("", "uncharacterized"))
+ps<-ps %>% subset_samples(Site=="Oral"|Site=="Rectal"|Site=="Skin"|Site=="EC"|Site=="Bed_Railing"|Site=="Computer_surface"|Site=="Drain"|Site=="Medical_Equipment"|Site=="Pickle"|Site=="Room_surfaces"|Site=="Ventilator_tubing"|Site=="Glove_box"|(Site=="Cerebrospinal_Fluid"&Batch=="2")|Site=="Tracheal_aspirate"|Site=="Urine"|Site=="Fecal")%>%prune_taxa(taxa_sums(.) > 0, .)
+tab2<-sample_data(ps)
+ps_sub<-ps %>% subset_samples(as.numeric(AGE)>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=1000, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+tmpsampdata<-sample_data(ps)
+tmpsampdata$Patient<-str_pad(tmpsampdata$Patient,5,pad=0)
+tmpsampdata$Index<-paste0(tmpsampdata$Patient,"_",tmpsampdata$Day)
+sample_data(ps)<-tmpsampdata
+```
+
+```{r adapt-079}
+removeprefix<-function(x){
+rownames(x)<-gsub("TBI_01_","",rownames(x))
+rownames(x)<-gsub("TBI_02_","",rownames(x))
+colnames(x)<-gsub("TBI_01_","",colnames(x))
+colnames(x)<-gsub("TBI_02_","",colnames(x))
+return(x)
+}
+```
+
+
+
+###Distance to Controls
+###Oral Intub
+```{r adapt-080}
+# COMPARE ORAL DISTANCES TO CONTROL
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site=="Oral")%>%subset_samples((Index%in%Intubated_Samples$Index)|(Type=="CON"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site=="Oral")%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Type=="CON"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Intubated"
+IntDis$Site<-"Oral"
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"Not Intubated"
+NotIntDis$Site<-"Oral"
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+RectalInt<-All
+colnames(RectalInt)[2]<-"State"
+```
+
+###Rectal Intub
+```{r adapt-081}
+# COMPARE RECTAL DISTANCES TO CONTRO
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-""
+ps_In<-ps_sub%>%subset_samples(Site=="Rectal")%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site=="Rectal")%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Intubated"
+IntDis$Site<-"Rectal"
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"Not Intubated"
+NotIntDis$Site<-"Rectal"
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+
+OralInt<-All
+colnames(OralInt)[2]<-"State"
+a<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()
+```
+
+###Skin Intub
+```{r adapt-082}
+# COMPARE SKIN DISTANCES TO CONTRO
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site=="Skin")%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site=="Skin")%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Intubated"
+IntDis$Site<-"Skin"
+colnames(IntDis)[1]<-"Dist"
+
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"Not Intubated"
+NotIntDis$Site<-"Skin"
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+SkinInt<-All
+colnames(SkinInt)[2]<-"State"
+a<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()
+```
+
+
+#otu2<-otu_table(ps)
+#otu2<-t(otu2)
+#otu2<-as.data.frame(otu2)
+#otu2$ID<-rownames(otu2)
+#otu2$ID<-gsub("TBI_01_","",otu2$ID)
+#otu2$ID<-gsub("TBI_02_","",otu2$ID)
+#otu2<-otu2[order(otu2$ID),]
+#otu2<-otu2[,-3148]
+#otu2<-as.matrix(otu2)
+#otu2<-t(otu2)
+#otu_table(ps)<-otu2
+#samp<-sample_data(ps)
+
+
+
+
+```{r adapt-083}
+# COMPARE DISTANCES INTUBATED
+x<-"Oral"
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Oral<-All
+Oralyes<-subset(Oral, Intubated=="Yes")
+Oralno<-subset(Oral, Intubated=="No")
+wilcox.test(Oralyes$Dist,Oralno$Dist)
+
+x<-"Rectal"
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Rectal<-All
+Rectalyes<-subset(Rectal, Intubated=="Yes")
+Rectalno<-subset(Rectal, Intubated=="No")
+wilcox.test(Rectalyes$Dist,Rectalno$Dist)
+
+x<-"Skin"
+Intubated_Samples<-subset(Metastates, Intubated.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Intubated.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Skin<-All
+Skinyes<-subset(Skin, Intubated=="Yes")
+Skinno<-subset(Skin, Intubated=="No")
+wilcox.test(Skinyes$Dist,Skinno$Dist)
+```
+
+```{r adapt-084}
+All<-rbind(Rectal,Skin,Oral)
+AllI<-All
+AllI$Variable<-"Intubation"
+Intubatedplot<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()+facet_wrap(~Site)
+```
+
+```{r adapt-085}
+# COMPARE DISTANCES ANTIBIOTICS
+x<-"Oral"
+Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Oral<-All
+
+x<-"Rectal"
+Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Rectal<-All
+
+x<-"Skin"
+Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==1)
+Non_Intubated_Samples<-subset(Metastates, Antibiotics.on.this.day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Skin<-All
+```
+
+```{r adapt-086}
+All<-rbind(Rectal,Skin,Oral)
+AllA<-All
+AllA$Variable<-"Antibiotics"
+Antibioticsplot<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()+facet_wrap(~Site)
+```
+
+```{r adapt-087}
+# COMPARE DISTANCES PARENTERAL NUTRITION
+x<-"Oral"
+Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Oral<-All
+
+x<-"Rectal"
+Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Rectal<-All
+
+x<-"Skin"
+Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Parenteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Skin<-All
+```
+
+```{r adapt-088}
+All<-rbind(Rectal,Skin,Oral)
+AllP<-All
+AllP$Variable<-"Parenteral nutrition"
+Parenteralplot<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()+facet_wrap(~Site)
+```
+
+```{r adapt-089}
+# COMPARE DISTANCES ENTERAL NUTRITION
+x<-"Oral"
+Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Oral<-All
+
+x<-"Rectal"
+Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Rectal<-All
+
+x<-"Skin"
+Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==1)
+Non_Intubated_Samples<-subset(Metastates, Enteral_nutrition_on_this_day==0)
+ps_In<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_NotIn<-ps_sub%>%subset_samples(Site==x)%>%subset_samples((Index%in%Non_Intubated_Samples$Index)|(Group=="Healthy"))%>%prune_taxa(taxa_sums(.) > 0, .)
+dis<-phyloseq::distance(ps_In, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+IntDis<-dis[1:q,p:ncol(dis)]
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.vector(IntDis)
+IntDis<-unique(IntDis)
+IntDis<-as.data.frame(IntDis)
+IntDis$Intubated<-"Yes"
+IntDis$Site<-x
+colnames(IntDis)[1]<-"Dist"
+dis<-phyloseq::distance(ps_NotIn, method="wunifrac")
+dis<-as.matrix(dis)
+dis<-removeprefix(dis)
+dis<-dis[order(rownames(dis)),order(colnames(dis))]
+p<-colnames(dis)
+p<-grep("PAT",p)[1]
+q<-p-1
+NotIntDis<-dis[1:q,p:ncol(dis)]
+NotIntDis<-as.vector(NotIntDis)
+NotIntDis<-unique(NotIntDis)
+NotIntDis<-as.data.frame(NotIntDis)
+NotIntDis$Intubated<-"No"
+NotIntDis$Site<-x
+colnames(NotIntDis)[1]<-"Dist"
+All<-rbind(IntDis,NotIntDis)
+Skin<-All
+```
+
+```{r adapt-090}
+All<-rbind(Rectal,Skin,Oral)
+AllE<-All
+AllE$Variable<-"Enteral nutrition"
+Enteralplot<-ggplot(All, aes(x=Intubated, y=Dist))+geom_boxplot()+facet_wrap(~Site)
+```
+
+```{r adapt-091}
+# COMBINE ALL VARIABLES
+Combined<-rbind(AllI,AllA,AllP,AllE)
+a<-ggplot(Combined, aes(x=Site,y=Dist,colour=Intubated))+geom_boxplot()+facet_wrap(~Variable,scales="free")+theme_classic()+scale_colour_manual(values=c("Black","Red"))
+```
+
+Wilcoxon Tests
+```{r adapt-092}
+# WCOX TEST FUNCTION
+wcoxtest<-function(x,y){
+  J<-subset(x, Site==y)
+  Jyes<-subset(J, J[,2]=="Yes")
+  Jno<-subset(J, J[,2]=="No")
+  w<-wilcox.test(Jyes$Dist,Jno$Dist,alternative="greater")
+  return(w)
+}
+```
+
+```{r adapt-093}
+# WILCOXON TESTS
+print ("Antibiotics Yes")
+for (i in c("Oral","Rectal","Skin")){
+  k<-wcoxtest(AllA,i)
+  print(k)
+}
+print ("Intubation Yes")
+for (i in c("Oral","Rectal","Skin")){
+  k<-wcoxtest(AllI,i)
+  print(k)
+}
+
+print ("Parenteral Nutrition Yes")
+for (i in c("Oral","Rectal","Skin")){
+  k<-wcoxtest(AllP,i)
+  print(k)
+}
+
+print ("Enteral Nutrition Yes")
+for (i in c("Oral","Rectal","Skin")){
+  k<-wcoxtest(AllE,i)
+  print(k)
+}
+```
+
+KS-test
+
+```{r adapt-094}
+# KOMOLGROV SMIRMOV TESTS FUNCTION
+KStest<-function(x,y){
+  J<-subset(x, Site==y)
+  Jyes<-subset(J, J[,2]=="Yes")
+  Jno<-subset(J, J[,2]=="No")
+  k<-ks.test(Jyes$Dist,Jno$Dist,alternative="greater")
+  return(k)
+}
+```
+
+```{r adapt-095}
+# KOMOLGROV SMIRMOV TESTS
+print("Antibiotics No")
+for (i in c("Oral","Rectal","Skin")){
+  print(i)
+  k<-KStest(AllA,i)
+  print(k)
+}
+print("Intubated No")
+for (i in c("Oral","Rectal","Skin")){
+  print(i)
+  k<-KStest(AllI,i)
+  print(k)
+}
+print("Parenteral Nutrition No")
+for (i in c("Oral","Rectal","Skin")){
+  print(i)
+  k<-KStest(AllP,i)
+  print(k)
+}
+print("Enteral Nutrition No")
+for (i in c("Oral","Rectal","Skin")){
+  print(i)
+  k<-KStest(AllE,i)
+  print(k)
+}
+```
+
+#FIGURE 5
+```{r adapt-096}
+# DENSITY PLOTS OF DISTANCE TO CONTROLS BASED ON VARIABLES
+Idense<-ggplot(AllI, aes(x=Dist, fill=Intubated))+geom_density(alpha=0.5)+facet_grid(~Site)+ggtitle("Intubation")+theme_classic()+theme(legend.text=element_text(size=rel(0.8)))
+Adense<-ggplot(AllA, aes(x=Dist, fill=Intubated))+geom_density(alpha=0.5)+facet_grid(~Site)+ggtitle("Antibiotics")+theme_classic()+theme(legend.text=element_text(size=rel(0.8)))
+Pdense<-ggplot(AllP, aes(x=Dist, fill=Intubated))+geom_density(alpha=0.5)+facet_grid(~Site)+ggtitle("Parenteral Feeding")+theme_classic()+theme(legend.text=element_text(size=rel(0.8)))
+Edense<-ggplot(AllE, aes(x=Dist, fill=Intubated))+geom_density(alpha=0.5)+facet_grid(~Site)+ggtitle("Enteral Feeding")+theme_classic()+theme(legend.text=element_text(size=rel(0.8)))
+grid.arrange(Idense,Adense,Pdense,Edense)
+
+Allcomplete<-rbind(AllI,AllA,AllP,AllE)
+metavariableplot<-ggplot(Allcomplete, aes(x=Dist, fill=Intubated))+geom_density(alpha=0.5)+facet_grid(Variable~Site)+theme_classic()+xlab("Distance from Control Samples")+scale_fill_manual(values=c("blue", "red"))
+ggsave(file="results/private/Densityplots.pdf",plot=metavariableplot,width=11,height=8.5)
+```
+
+
+```{r adapt-097}
+#Single Patient Comparisons
+#library("ancom.R")
+library(exactRankTests)
+library(nlme)
+gm_mean = function(x, na.rm=TRUE){
+  exp(sum(log(x[x > 0]), na.rm=na.rm) / length(x))
+}
+MBDAY<-read.xlsx("data/private/Microbiome2meta.xlsx",sheet=2,detectDates=TRUE)
+```
+
+```{r adapt-098}
+# ,echo=FALSE,warning=FALSE
+ps<-""
+ps<-import_biom("data/private/taxa5.biom",treefilename="data/private/All2_otus_aligned.tre",refseqfilename="data/private/All2_otus.fa",parseFunction=parse_taxonomy_greengenes)
+table(sample_data(ps)$AGE)
+sample_data(ps)$AGE<-as.numeric(sample_data(ps)$AGE)
+sample_data(ps)$Day<-as.numeric(sample_data(ps)$Day)
+sample_data(ps)$Batch<-as.numeric(sample_data(ps)$Batch)
+sample_data(ps)$Count<-as.numeric(sample_data(ps)$Count)
+sample_data(ps) %>% group_by(AGE) %>% dplyr::summarize(n = length(unique(Patient)))
+ps = subset_taxa(ps, !is.na(Phylum) & !Phylum %in% c("", "uncharacterized"))
+ps<-ps %>% subset_samples(Site=="Oral"|Site=="Rectal"|Site=="Skin"|Site=="EC"|Site=="Bed_Railing"|Site=="Computer_surface"|Site=="Drain"|Site=="Medical_Equipment"|Site=="Pickle"|Site=="Room_surfaces"|Site=="Ventilator_tubing"|Site=="Glove_box"|(Site=="Cerebrospinal_Fluid"&Batch=="2")|Site=="Tracheal_aspirate"|Site=="Urine"|Site=="Fecal")%>%prune_taxa(taxa_sums(.) > 0, .)
+tab2<-sample_data(ps)
+#ggplot(sample_data(ps), aes(x=as.numeric(AGE))) + geom_histogram(stat="count") + xlab("age")+theme(axis.text.x =element_text(angle=90))
+```
+
+```{r adapt-099}
+ps_sub<-ps %>% subset_samples(AGE>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_sub<-prune_samples(sample_sums(ps_sub)>=200, ps_sub)%>%prune_taxa(taxa_sums(.) > 0, .)
+```
+
+```{r adapt-100}
+sites<-c("Rectal","Skin","Oral")
+PHY<-list()
+for (i in sites){
+ps_OSRF<-ps_sub%>% subset_samples(Site==i)%>% subset_samples(AGE>2)%>%subset_samples(Count>=200)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_OSRF<-prune_samples(sample_sums(ps_OSRF)>=200, ps_OSRF)%>%prune_taxa(taxa_sums(.) > 0, .)
+PHY[[i]]<-ps_OSRF
+}
+```
+
+#FIGURE 4
+#Compare beta diversities
+```{r adapt-101}
+# Compare within sample beta diversities
+dis<-list()
+Alld<-""
+AllA<-""
+AllAll<-""
+for (i in sites){
+D<-PHY[[i]]
+selectPatients2 <- readLines("data/private/longitudinal_subjects.txt")
+for (j in selectPatients2){
+E<-D%>%subset_samples(Patient==j)
+E<-prune_samples(sample_sums(E)>=1000, E)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <- rarefy_even_depth(E,rngseed=311)
+dista<-phyloseq::distance(ps_rare, method="wunifrac", type="samples")
+dista2<-unique(as.vector(dista))
+dis[[j]]<-cbind(j,as.numeric(dista2),i)
+}
+
+oldistans<-""
+for (j in selectPatients2){
+  distans<-dis[[j]]
+  Alld<-rbind(distans,oldistans)
+  oldistans<-Alld
+}
+
+Alld<-Alld[-nrow(Alld),]
+Alld<-as.data.frame(Alld)
+colnames(Alld)<-c("SampleID","Distance","Site")
+AllSamples<-Alld
+rownames(AllSamples)<-c(1:dim(AllSamples)[1])
+
+b="CON"
+C<-D%>%subset_samples(Type==b)
+C<-prune_samples(sample_sums(C)>=1000,C)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <- rarefy_even_depth(C,rngseed=311)
+dista<-phyloseq::distance(ps_rare, method="wunifrac", type="samples")
+dista2<-as.matrix(dista)
+dista2<-unique(as.vector(dista))
+AllCON<-as.data.frame(cbind("CON",as.numeric(dista2),i))
+colnames(AllCON)<-c("SampleID","Distance","Site")
+b="PAT"
+C<-D%>%subset_samples(Type==b)
+C<-prune_samples(sample_sums(C)>=1000,C)%>%prune_taxa(taxa_sums(.) > 0, .)
+ps_rare <- rarefy_even_depth(C,rngseed=311)
+dista<-phyloseq::distance(ps_rare, method="wunifrac", type="samples")
+tmp<-""
+colvector<-""
+rowvector<-""
+tmp<-as.matrix(dista)
+for (j in 1:dim(tmp)[1]){
+  #print (tmp[j,])
+   patient<-rownames(tmp)[j]
+   patient<-gsub("TBI_01_PAT_","",patient)
+   patient<-gsub("TBI_02_PAT_","",patient)
+   #print(patient)
+   patient<-strsplit(patient,"_")[[1]]
+   patient<-patient[[1]]
+   rowvector[j]<-patient
+   colvector[j]<-patient
+}
+colnames(tmp)<-colvector
+rownames(tmp)<-rowvector
+for (u in 1:dim(tmp)[1]){
+  name1<-rownames(tmp)[u]
+  for (v in 1:dim(tmp)[1]){
+    name2<-colnames(tmp)[v]
+    if (name1==name2){
+      tmp[u,v]<-0
+    }
+  }
+}
+dista2<-as.matrix(tmp)
+dista2<-unique(as.vector(tmp))
+dista2<-dista2[dista2>0]
+AllPAT<-as.data.frame(cbind("PAT",as.numeric(dista2),i))
+colnames(AllPAT)<-c("SampleID","Distance","Site")
+
+#Distsample<-Alld$SampleID
+#SampleID<-as.data.frame(Distsample)
+#Distance<-Alld$Distance
+#Distance<-as.data.frame(Distance)
+#Alle<-cbind(SampleID,Distance,i)
+#colnames(distpat)<-c("SampleID","Distance","Site")
+#Alle$Distance<-levels(droplevels(Alle$Distance))=
+AllPATs<-as.data.frame(AllPAT)
+AllCON<-as.data.frame(AllCON)
+All<-rbind(AllSamples,AllPAT,AllCON)
+AllAll<-rbind(AllAll,All)
+}
+write.table(AllAll,"results/private/tmp.txt")
+data<-read.table("results/private/tmp.txt",sep=" ",header=T,stringsAsFactors = FALSE)
+data<-dplyr::filter(data, !is.na(Site))
+data<-as.data.frame(data)
+data$SampleID <- factor(data$SampleID, levels = c("CON", "PAT", readLines("data/private/subject_plot_order.txt")))
+scol<-iwanthue(length(unique(data$SampleID)))
+scol<-as.vector(scol)
+a<-ggplot(data, aes(x=SampleID,y=Distance,fill=SampleID))+geom_boxplot()+theme_classic()+facet_wrap(~Site,nrow=3)+scale_fill_manual(values=scol)
+ggsave(filename="results/private/Fig4.pdf", plot=a, width=11, height=8.5)
+```
+
+```{r adapt-102}
+# PLOT FIGURE 4
+#Compare Distributions
+distrectal<-list("")
+selectPatients3 <- c(readLines("data/private/longitudinal_subjects.txt"), "PAT", "CON")
+for (i in selectPatients3){
+  tmp<-subset(data, SampleID==i&Site=="Rectal")
+  distrectal[[i]]<-tmp
+}
+
+distskin<-list("")
+selectPatients3 <- c(readLines("data/private/longitudinal_subjects.txt"), "PAT", "CON")
+for (i in selectPatients3){
+  tmp<-subset(data, SampleID==i&Site=="Skin")
+  distskin[[i]]<-tmp
+}
+
+distoral<-list("")
+selectPatients3 <- c(readLines("data/private/longitudinal_subjects.txt"), "PAT", "CON")
+for (i in selectPatients3){
+  tmp<-subset(data, SampleID==i&Site=="Oral")
+  distoral[[i]]<-tmp
+}
+```
+
+```{r adapt-103}
+# KS TESTS
+##KS test
+for (i in selectPatients3){
+j<-ks.test(distrectal[[i]]$Distance,distrectal[["CON"]]$Distance, alternative="less")
+print(i)
+print(j)
+}
+```
+
+```{r adapt-104}
+ksfunction<-function(x,y){
+  lib<-x
+  site<-y
+  print(lib[[site]])
+  tmp<-lib[[site]]
+  print(ks.test(tmp[tmp$Infection=="Yes",1],tmp[tmp$Infection=="No",1],alternative="two.sided"))
+  print(ks.test(tmp[tmp$Infection=="Yes",1],tmp[tmp$Infection=="No",1],alternative="less"))
+  print(ks.test(tmp[tmp$Infection=="Yes",1],tmp[tmp$Infection=="No",1],alternative="greater"))
+}
+```
+
+
+```{r adapt-105}
+library("graph4lg")
+a<-as.list("")
+Infectlist<-list("")
+for (i in c("Rectal","Oral","Skin")){
+Infections<-read.table("data/private/Infections.txt",sep="\t",header=T)
+colnames(Infections)
+meta3<-right_join(meta2,Infections,by="SampleID")
+rownames(meta3)<-meta3$SampleID
+sample_data(ps_scale)<-meta3
+pstmp<-subset_samples(ps_scale,Site.y==i)
+dist<-phyloseq::distance(pstmp, method="wunifrac")
+meta4<-meta(pstmp)
+dist<-as.matrix(dist)
+metadist<-cbind(meta4,dist)
+meta4$Infection<-factor(meta4$Infection,levels=c("CON","0","1"))
+meta4<-meta4[order(meta4$Infection),]
+ids<-meta4$Sample.ID
+ids<-as.vector(ids)
+dist2<-reorder_mat(dist,ids)
+All<-cbind(meta4,dist2)
+#Con<-1:92
+#Noninfect
+rangenoninfect<-grep("0",meta4$Infection)
+rangeinfect<-grep("1",meta4$Infection)
+Control<-grep("CON",meta4$Infection)
+Controlvsinfect<-dist2[Control,rangeinfect]
+Controlvsnoninfect<-dist2[Control,rangenoninfect]
+Controlvsinfect<-as.vector(Controlvsinfect)
+Controlvsnoninfect<-as.vector(Controlvsnoninfect)
+Controlvsinfect<-as.data.frame(Controlvsinfect)
+colnames(Controlvsinfect)[1]<-"Dist"
+Controlvsinfect$Infection<-"Yes"
+Controlvsinfect$Site<-i
+Controlvsnoninfect<-as.data.frame(Controlvsnoninfect)
+colnames(Controlvsnoninfect)[1]<-"Dist"
+Controlvsnoninfect$Infection<-"No"
+Controlvsnoninfect$Site<-i
+Allinfect<-rbind(Controlvsinfect,Controlvsnoninfect)
+Infectlist[[i]]<-Allinfect
+titl<-paste0("Distance from Control in ",i," Samples")
+a[[i]]<-ggplot(Allinfect, aes(x=Dist,fill=Infection))+geom_density(alpha=0.5)+ggtitle(titl)
+}
+```
+
+```{r adapt-106}
+library("graph4lg")
+b<-as.list("")
+Allpatientinfectlist<-list("")
+for (i in c("Rectal","Oral","Skin")){
+Infections<-read.table("data/private/Infections.txt",sep="\t",header=T)
+colnames(Infections)
+meta3<-right_join(meta2,Infections,by="SampleID")
+rownames(meta3)<-meta3$SampleID
+sample_data(ps_scale)<-meta3
+pstmp<-subset_samples(ps_scale,Site.y==i)
+dist<-phyloseq::distance(pstmp, method="wunifrac")
+meta4<-meta(pstmp)
+dist<-as.matrix(dist)
+metadist<-cbind(meta4,dist)
+meta4$PatientInfection<-factor(meta4$PatientInfection,levels=c("CON","0","1"))
+meta4<-meta4[order(meta4$PatientInfection),]
+ids<-meta4$Sample.ID
+ids<-as.vector(ids)
+dist2<-reorder_mat(dist,ids)
+All<-cbind(meta4,dist2)
+#Con<-1:92
+#Noninfect
+rangenoninfect<-grep("0",meta4$PatientInfection)
+rangeinfect<-grep("1",meta4$PatientInfection)
+Control<-grep("CON",meta4$PatientInfection)
+Controlvsinfect<-dist2[Control,rangeinfect]
+Controlvsnoninfect<-dist2[Control,rangenoninfect]
+Controlvsinfect<-as.vector(Controlvsinfect)
+Controlvsnoninfect<-as.vector(Controlvsnoninfect)
+Controlvsinfect<-as.data.frame(Controlvsinfect)
+colnames(Controlvsinfect)[1]<-"Dist"
+Controlvsinfect$PatientInfection<-"Yes"
+Controlvsinfect$Site<-i
+Controlvsnoninfect<-as.data.frame(Controlvsnoninfect)
+colnames(Controlvsnoninfect)[1]<-"Dist"
+Controlvsnoninfect$PatientInfection<-"No"
+Controlvsnoninfect$Site<-i
+Allpatientinfect<-rbind(Controlvsinfect,Controlvsnoninfect)
+Allpatientinfectlist[[i]]<-Allpatientinfect
+titl<-paste0("Distance from Control in ",i," Samples")
+tmp<-do.call("rbind",Allpatientinfectlist)
+b[[i]]<-ggplot(Allpatientinfect, aes(x=PatientInfection,fill=dist))+geom_boxplot(alpha=0.5)+ggtitle(title)
+}
+```
+
+```{r adapt-107}
+Combined<-rbind(AllI,AllA,AllP,AllE)
+Allinf<-rbind(Infectlist[["Rectal"]],Infectlist[["Oral"]],Infectlist[["Skin"]])
+Allinf$Variable<-"Infection"
+colnames(Allinf)[2]<-"Intubated"
+Allpatinf<-rbind(Allpatientinfectlist[["Rectal"]],Allpatientinfectlist[["Oral"]],Allpatientinfectlist[["Skin"]])
+Allpatinf$Variable<-"Infection(Patient)"
+colnames(Allpatinf)[2]<-"Intubated"
+Combined<-rbind(AllI,AllA,AllP,AllE,Allinf,Allpatinf)
+AllIplot<-ggplot(AllI, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+AllAplot<-ggplot(AllA, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+AllPplot<-ggplot(AllP, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+AllEplot<-ggplot(AllE, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+Allinfplot<-ggplot(Allinf, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+Allpatinfplot<-ggplot(Allpatinf, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_grid(~Site)+ylab("Weighted Unifrac Distance from\n Non-TBI group")+theme_classic()
+
+AllIplot<-AllIplot+ggtitle("Intubation")+xlab(NULL)
+AllAplot<-AllAplot+ggtitle("Antibiotics")+xlab(NULL)
+AllPplot<-AllPplot+ggtitle("Parenteral Feeding")+xlab(NULL)
+AllEplot<-AllEplot+ggtitle("Enteral Feeding")+xlab(NULL)
+Allinfplot<-Allinfplot+ggtitle("Infection")+xlab(NULL)
+Allpatinfplot<-Allpatinfplot+ggtitle("Infection(All patient timepoints)")+xlab(NULL)
+
+pdf("results/private/Distboxplots.pdf",width=8.5,height=11)
+grid.arrange(AllIplot,AllAplot,AllPplot,AllEplot,Allinfplot,Allpatinfplot)
+dev.off()
+
+
+
+Combined$Variable<-factor(Combined$Variable,levels=c("Intubation","Antibiotics","Parenteral nutrition","Enteral nutrition","Infection","Infection(Patient)"))
+a<-ggplot(Combined, aes(x=Intubated,y=Dist))+geom_boxplot()+facet_wrap(Site~Variable,scales="free")+theme_classic()+scale_colour_manual(values=c("Black","Red"))
+
+```
+```{r adapt-108}
+wcoxfunction<-function(x,y){
+  df<-x
+  site<-y
+  print(y)
+  All<-subset(df,Site==site)
+  print(wilcox.exact(All$Dist~All$Intubated,alternative="two.sided"))
+  print(wilcox.exact(All$Dist~All$Intubated,alternative="less"))
+  print(wilcox.exact(All$Dist~All$Intubated,alternative="greater"))
+}
+```
+
+```{r adapt-109}
+for (i in c("Oral","Rectal","Skin")){
+wcoxfunction(Allpatinf,i)
+}
+```
+
+
